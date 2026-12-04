@@ -93,6 +93,11 @@ static const struct {
 } fixed_titles[] = {
     { "Vita",          { "Vita",          "Vita" } },
     { "Vita Settings", { "Vita Settings", "Ajustes do Vita" } },
+    /* The entry and screen title are now "Customize" (Ray 2026-12-05: the
+     * Vita option is gone, the controls screen is "Customize"). The old
+     * "Vita" / "Vita Settings" keys stay so a menu file patched by an
+     * earlier build still resolves its labels instead of going blank. */
+    { "Customize",     { "Customize",     "Personalizar" } },
 };
 #define N_FIXED_TITLES (int)(sizeof(fixed_titles) / sizeof(fixed_titles[0]))
 

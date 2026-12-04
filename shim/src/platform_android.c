@@ -123,6 +123,13 @@ static void platform_android_apply_settings(void)
 
 void platform_init(void)
 {
+    /* Touch is handled by the finger system (front_touch) directly. SDL's
+     * default touch-to-mouse emulation would also turn every finger-down
+     * into a synthetic left-mouse click -- which fires the gun in gameplay
+     * -- and every drag into synthetic mouse motion, which double-counts
+     * the look. A real Bluetooth/USB mouse still sends its own button and
+     * motion events; only the touch synthesis is off. */
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_TIMER |
                  SDL_INIT_GAMECONTROLLER) != 0)
         rt_fatal(NULL, "SDL_Init: %s", SDL_GetError());
@@ -283,6 +290,16 @@ static void to_game(int dx, int dy, int32_t *gx, int32_t *gy)
         vh = dh;
         vx = vy = 0;
     }
+    /* The backend viewport is set by the render thread and can lag a frame
+     * behind a mode change. In the default widescreen mode the game image
+     * IS the full drawable, so a backend rect that is not full-screen is
+     * stale (the old pillarbox) -- using it would shift every tap by the
+     * old bars' offset. Trust the full drawable instead. */
+    if (!android_settings_aspect_keep() && (vw != dw || vh != dh)) {
+        vw = dw;
+        vh = dh;
+        vx = vy = 0;
+    }
     int x = (int)((int64_t)(dx - vx) * mode_w / vw);
     int y = (int)((int64_t)(dy - vy) * mode_h / vh);
     *gx = x < 0 ? 0 : x >= mode_w ? mode_w - 1 : x;
@@ -347,24 +364,30 @@ typedef struct AndroidButtonDef {
     int mouse_button;   /* ABK_MOUSE: 1 = right button (aim) */
     uint8_t dik;        /* ABK_KEY: the DirectInput code (Escape) */
 } AndroidButtonDef;
-/* Layout (landscape, fractions of the drawable). Fire is the large circle on
- * the right; aim/sprint flank it; the cluster is the small bottom-right 2x2
- * (jump, reload, use, next weapon); the joystick is the left circle with the
- * stance icon above it; hamburger top-left, Map top-right. Skip shares
- * Map's top-right spot but never shows at the same time. */
+/* Layout (landscape, fractions of the drawable), measured 1:1 from the
+ * reference image-18d6a48c.png (the snowy-mission phone shot): hamburger
+ * top-left; "Map" top-right; bottom-left a small white-circle joystick
+ * with the stance figure to its left, both near the bottom edge; right
+ * side a LARGE fire circle (bullet) with the aim crosshair above it on
+ * the right edge and the sprint running-man below it on the right edge;
+ * a small bottom-right cluster along the very bottom edge (reload, use,
+ * jump, next weapon). Fire is the largest button; the joystick is a small
+ * plain circle. Skip shares Map's top-right spot but never shows at the
+ * same time. (Use/weapon positions are estimated -- the reference shows
+ * the cluster but those two icons are not individually distinct.) */
 static const AndroidButtonDef android_buttons[AB_COUNT] = {
-    { AND_ICON_HAMBURGER, 0, NULL,   0.030f, 0.045f, 0.055f, ABK_KEY,   0,              0, DIK_ESCAPE },   /* menu */
-    { AND_ICON_NONE,      0, "Map",  0.965f, 0.045f, 0.0f,   ABK_PAD,   PAD_DPAD_RIGHT, 0, 0 },          /* map */
-    { AND_ICON_STICK,     0, NULL,   0.085f, 0.68f,  0.13f,  ABK_STICK, 0,              0, 0 },          /* joystick */
-    { AND_ICON_STANCE,    0, NULL,   0.085f, 0.50f,  0.070f, ABK_PAD,   PAD_L,          0, 0 },          /* stance */
-    { AND_ICON_BULLET,    0, NULL,   0.900f, 0.60f,  0.17f,  ABK_PAD,   PAD_R,          0, 0 },          /* fire */
-    { AND_ICON_CROSSHAIR, 0, NULL,   0.815f, 0.42f,  0.10f,  ABK_MOUSE, 0,              1, 0 },          /* aim */
-    { AND_ICON_RUN,       0, NULL,   0.815f, 0.66f,  0.10f,  ABK_PAD,   PAD_DPAD_DOWN,  0, 0 },          /* sprint */
-    { AND_ICON_JUMP,      0, NULL,   0.905f, 0.86f,  0.075f, ABK_PAD,   PAD_CROSS,      0, 0 },          /* jump */
-    { AND_ICON_RELOAD,    0, NULL,   0.955f, 0.86f,  0.075f, ABK_PAD,   PAD_SQUARE,     0, 0 },          /* reload */
-    { AND_ICON_USE,       0, NULL,   0.905f, 0.94f,  0.075f, ABK_PAD,   PAD_CIRCLE,     0, 0 },          /* use */
-    { AND_ICON_WEAPON,    0, NULL,   0.955f, 0.94f,  0.075f, ABK_PAD,   PAD_TRIANGLE,   0, 0 },          /* weapon */
-    { AND_ICON_NONE,      1, "Skip", 0.965f, 0.045f, 0.0f,   ABK_KEY,   0,              0, DIK_ESCAPE },   /* skip */
+    { AND_ICON_HAMBURGER, 0, NULL,   0.034f, 0.072f, 0.050f, ABK_KEY,   0,              0, DIK_ESCAPE },   /* menu */
+    { AND_ICON_NONE,      0, "Map",  0.920f, 0.080f, 0.0f,   ABK_PAD,   PAD_DPAD_RIGHT, 0, 0 },          /* map */
+    { AND_ICON_STICK,     0, NULL,   0.141f, 0.839f, 0.085f, ABK_STICK, 0,              0, 0 },          /* joystick */
+    { AND_ICON_STANCE,    0, NULL,   0.055f, 0.888f, 0.060f, ABK_PAD,   PAD_L,          0, 0 },          /* stance */
+    { AND_ICON_BULLET,    0, NULL,   0.862f, 0.703f, 0.150f, ABK_PAD,   PAD_R,          0, 0 },          /* fire */
+    { AND_ICON_CROSSHAIR, 0, NULL,   0.955f, 0.622f, 0.090f, ABK_MOUSE, 0,              1, 0 },          /* aim */
+    { AND_ICON_RUN,       0, NULL,   0.964f, 0.756f, 0.075f, ABK_PAD,   PAD_DPAD_DOWN,  0, 0 },          /* sprint */
+    { AND_ICON_JUMP,      0, NULL,   0.916f, 0.944f, 0.070f, ABK_PAD,   PAD_CROSS,      0, 0 },          /* jump */
+    { AND_ICON_RELOAD,    0, NULL,   0.795f, 0.955f, 0.070f, ABK_PAD,   PAD_SQUARE,     0, 0 },          /* reload */
+    { AND_ICON_USE,       0, NULL,   0.855f, 0.950f, 0.070f, ABK_PAD,   PAD_CIRCLE,     0, 0 },          /* use */
+    { AND_ICON_WEAPON,    0, NULL,   0.960f, 0.880f, 0.070f, ABK_PAD,   PAD_TRIANGLE,   0, 0 },          /* weapon */
+    { AND_ICON_NONE,      1, "Skip", 0.920f, 0.080f, 0.0f,   ABK_KEY,   0,              0, DIK_ESCAPE },   /* skip */
 };
 
 typedef struct AndroidButtonRect {

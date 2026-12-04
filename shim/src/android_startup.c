@@ -312,6 +312,10 @@ typedef struct AndroidVideo {
     int64_t duration_us;
     SDL_AudioDeviceID audio_dev;
     int audio_rate, audio_channels, audio_float;
+    SDL_AudioSpec audio_have;    /* device format actually obtained */
+    SDL_AudioCVT audio_cvt;      /* decoder PCM -> device format */
+    int audio_cvt_built;         /* 1 if audio_cvt converts (specs differ) */
+    int audio_queued;            /* audio buffers queued to SDL (diagnostic) */
     int video_eos, audio_eos, video_input_eos, audio_input_eos;
     uint8_t *rgba;           /* vw x vh RGBA frame buffer */
     GLuint tex;              /* GL texture holding the current frame */
@@ -566,6 +570,12 @@ fail:
 /* Close the video, freeing the codec, the audio device and the GL texture. */
 static void startup_video_close(AndroidVideo *vid)
 {
+    /* Diagnostic: the decoder ran but no audio ever reached SDL (device
+     * open failed, or the decoder produced nothing). Also fires if the
+     * video was skipped in the first second, so treat it as a hint, not
+     * proof. */
+    if (vid->acodec && vid->audio_queued == 0)
+        rt_log("startup: intro audio never flowed (decoder ran, 0 buffers queued)");
     if (vid->audio_dev) {
         SDL_CloseAudioDevice(vid->audio_dev);
         vid->audio_dev = 0;
@@ -624,33 +634,90 @@ static void startup_video_drain_audio(AndroidVideo *vid)
         uint8_t *buf = AMediaCodec_getOutputBuffer(vid->acodec, (size_t)out, &sz);
         if (buf && info.size > 0) {
             if (!vid->audio_dev) {
-                SDL_AudioSpec want, have;
+                /* Open the device letting SDL negotiate: the decoder's exact
+                 * rate/format is not always available on Android (AAudio /
+                 * OpenSL ES may only offer the device's native rate), and
+                 * with allowed_changes=0 the open failed silently, so the
+                 * decoder's audio was drained and thrown away -- video
+                 * played, no sound. The obtained spec is kept so the PCM
+                 * can be converted to it below. */
+                SDL_AudioSpec want;
                 memset(&want, 0, sizeof(want));
                 want.freq = vid->audio_rate > 0 ? vid->audio_rate : 44100;
                 want.format = AUDIO_S16SYS;
                 want.channels = (uint8_t)(vid->audio_channels > 0 ? vid->audio_channels : 2);
                 want.samples = 4096;
-                vid->audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-                if (vid->audio_dev)
+                vid->audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &vid->audio_have,
+                    SDL_AUDIO_ALLOW_FREQUENCY_CHANGE | SDL_AUDIO_ALLOW_FORMAT_CHANGE |
+                    SDL_AUDIO_ALLOW_CHANNELS_CHANGE);
+                if (!vid->audio_dev) {
+                    rt_log("startup: SDL_OpenAudioDevice failed: %s", SDL_GetError());
+                } else {
+                    rt_log("startup: intro audio device: %d Hz, %d ch, fmt %d (decoder %d Hz, %d ch)",
+                           (int)vid->audio_have.freq, (int)vid->audio_have.channels,
+                           (int)vid->audio_have.format,
+                           vid->audio_rate, vid->audio_channels);
                     SDL_PauseAudioDevice(vid->audio_dev, 0);
+                    /* Build the decoder-PCM -> device-format conversion.
+                     * The decoder gives s16 (or float, converted to s16
+                     * below) at audio_rate/audio_channels; the device may
+                     * have given back something else. */
+                    int src_rate = vid->audio_rate > 0 ? vid->audio_rate : 44100;
+                    int src_ch = vid->audio_channels > 0 ? vid->audio_channels : 2;
+                    memset(&vid->audio_cvt, 0, sizeof(vid->audio_cvt));
+                    int cvt = SDL_BuildAudioCVT(&vid->audio_cvt, AUDIO_S16SYS, (Uint8)src_ch, src_rate,
+                                                vid->audio_have.format,
+                                                vid->audio_have.channels, vid->audio_have.freq);
+                    vid->audio_cvt_built = (cvt == 1);
+                    if (cvt < 0)
+                        rt_log("startup: SDL_BuildAudioCVT failed: %s", SDL_GetError());
+                }
             }
             if (vid->audio_dev) {
+                const uint8_t *pcm = buf + info.offset;
+                uint32_t pcm_len = (uint32_t)info.size;
+                int16_t *tmp = NULL;
                 if (vid->audio_float) {
                     /* float PCM -> s16 (AAC decoders normally give s16). */
                     int frames = info.size / 4;
-                    int16_t *pcm = (int16_t *)malloc((size_t)frames * sizeof(int16_t));
-                    if (pcm) {
+                    tmp = (int16_t *)malloc((size_t)frames * sizeof(int16_t));
+                    if (tmp) {
                         const float *f = (const float *)(buf + info.offset);
                         for (int k = 0; k < frames; k++) {
                             float s = f[k] * 32767.0f;
-                            pcm[k] = s < -32768.0f ? -32768 : s > 32767.0f ? 32767 : (int16_t)s;
+                            tmp[k] = s < -32768.0f ? -32768 : s > 32767.0f ? 32767 : (int16_t)s;
                         }
-                        SDL_QueueAudio(vid->audio_dev, pcm, (uint32_t)frames * sizeof(int16_t));
-                        free(pcm);
+                        pcm = (const uint8_t *)tmp;
+                        pcm_len = (uint32_t)frames * sizeof(int16_t);
+                    } else {
+                        pcm_len = 0;
                     }
-                } else {
-                    SDL_QueueAudio(vid->audio_dev, buf + info.offset, (uint32_t)info.size);
                 }
+                if (pcm_len > 0) {
+                    if (vid->audio_cvt_built) {
+                        /* Convert decoder PCM to the device's format. */
+                        uint32_t cap = pcm_len * (uint32_t)vid->audio_cvt.len_mult;
+                        uint8_t *conv = (uint8_t *)malloc(cap);
+                        if (conv) {
+                            vid->audio_cvt.buf = conv;
+                            vid->audio_cvt.len = (int)pcm_len;
+                            memcpy(conv, pcm, pcm_len);
+                            if (SDL_ConvertAudio(&vid->audio_cvt) == 0) {
+                                SDL_QueueAudio(vid->audio_dev, vid->audio_cvt.buf,
+                                               (uint32_t)vid->audio_cvt.len_cvt);
+                                vid->audio_queued++;
+                            }
+                            free(conv);
+                            vid->audio_cvt.buf = NULL;
+                        }
+                    } else {
+                        SDL_QueueAudio(vid->audio_dev, pcm, pcm_len);
+                        vid->audio_queued++;
+                    }
+                    if (vid->audio_queued == 1)
+                        rt_log("startup: intro audio flowing (%d Hz)", vid->audio_rate);
+                }
+                free(tmp);
             }
         }
         AMediaCodec_releaseOutputBuffer(vid->acodec, (size_t)out, false);
