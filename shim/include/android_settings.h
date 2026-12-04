@@ -32,12 +32,18 @@ float android_settings_stick_sensitivity(void);
  * default 1. */
 int android_settings_front_touch(void);
 /* On-screen touch buttons (Phase 2; the visible buttons are drawn by the
- * game's own HUD, in-UI). igi.cfg onscreen_buttons=0|1, default 0 (off).
+ * game's own HUD, in-UI). igi.cfg onscreen_buttons=0|1, default 1 (on).
  * Design (Ray, 2026-12-04; reference image-18d6a48c.png): subtle white
  * only, thin outlines, semi-transparent, no padding/glass/glow -- top-left
  * hamburger, top-right "Map", left small white circular joystick + stance
  * icon, right large circular fire button (bullet icon) + aim + sprint +
  * bottom-right cluster. Do NOT use the Vita's rect+letter button look. */
 int android_settings_onscreen_buttons(void);
+/* Aspect framing. igi.cfg aspect=keep|fill, default keep: the game is 4:3,
+ * so keep renders it pillarboxed (black bars on the sides) instead of
+ * stretching it to the wide phone display. aspect=fill opts back into the
+ * stretch. The renderer's Vita settings store defaults to fill and reads a
+ * different igi.cfg path, so Android owns this key itself. */
+int android_settings_aspect_keep(void);
 
 #endif

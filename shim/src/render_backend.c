@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>   /* sinf/cosf for the Android on-screen button circles */
 
 #if defined(__APPLE__)
 #define GL_SILENCE_DEPRECATION
@@ -1457,7 +1458,7 @@ void bk_overlay(const void *p)
  * buffer (the `first` offset only shifts the vertex stream), GL_TRIANGLES maps
  * straight to a native sceGxm draw. On the real Vita the GL_QUADS path closed the
  * game when the buttons were enabled; the native triangle path draws them fine. */
-#define BTN_MAX_VERTS 4096
+#define BTN_MAX_VERTS 8192   /* Android circles/icons/text need more than the Vita rects */
 static float btn_verts[BTN_MAX_VERTS * 2];
 static int btn_count;
 
@@ -1484,6 +1485,168 @@ static void btn_label(char ch, float cx, float cy, float px)
                 float x0 = x + (float)col * px, y0 = y + (float)row * px;
                 btn_quad(x0, y0, x0 + px, y0 + px);
             }
+}
+
+/* ---- Android on-screen buttons (style 1) ----------------------------------
+ * Ray's 1:1 reference: thin white circle outlines with a line-drawn icon, or
+ * plain white text, no filled body, no background, no glow. Everything is
+ * built from triangles into btn_verts like the Vita path (gl4es/GLES has no
+ * reliable line width), so a "line" is a thin quad and a circle is a ring of
+ * quads. Coordinates are drawable pixels, y down. */
+
+static void btn_tri(float ax, float ay, float bx, float by, float cx, float cy)
+{
+    if (btn_count + 3 > BTN_MAX_VERTS)
+        return;
+    float *v = &btn_verts[btn_count * 2];
+    v[0] = ax; v[1] = ay; v[2] = bx; v[3] = by; v[4] = cx; v[5] = cy;
+    btn_count += 3;
+}
+
+static void btn_quad4(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3)
+{
+    btn_tri(x0, y0, x1, y1, x2, y2);
+    btn_tri(x0, y0, x2, y2, x3, y3);
+}
+
+/* A thick line segment (x0,y0)-(x1,y1), thickness t, as one quad. */
+static void btn_line(float x0, float y0, float x1, float y1, float t)
+{
+    float dx = x1 - x0, dy = y1 - y0;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 0.001f)
+        return;
+    float nx = -dy / len * t * 0.5f, ny = dx / len * t * 0.5f;
+    btn_quad4(x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny);
+}
+
+/* A circle outline (ring) of radius r and thickness t, as quads. */
+static void btn_circle_outline(float cx, float cy, float r, float t)
+{
+    if (r <= 0.0f || t <= 0.0f)
+        return;
+    const int N = 28;
+    float ri = r - t;
+    if (ri < 0.0f)
+        ri = 0.0f;
+    for (int i = 0; i < N; i++) {
+        float a0 = (float)i / (float)N * 6.283185307f, a1 = (float)(i + 1) / (float)N * 6.283185307f;
+        float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+        btn_quad4(cx + c0 * r, cy + s0 * r, cx + c1 * r, cy + s1 * r,
+                  cx + c1 * ri, cy + s1 * ri, cx + c0 * ri, cy + s0 * ri);
+    }
+}
+
+/* A filled circle of radius r (triangle fan). */
+static void btn_circle_fill(float cx, float cy, float r)
+{
+    if (r <= 0.0f)
+        return;
+    const int N = 20;
+    for (int i = 0; i < N; i++) {
+        float a0 = (float)i / (float)N * 6.283185307f, a1 = (float)(i + 1) / (float)N * 6.283185307f;
+        btn_tri(cx, cy, cx + cosf(a0) * r, cy + sinf(a0) * r, cx + cosf(a1) * r, cy + sinf(a1) * r);
+    }
+}
+
+/* Multi-character text (the 3x5 glyphs, same scale as the overlay); x,y is the
+ * top-left of the first glyph, px the font-pixel size. */
+static void btn_text(const char *s, float x, float y, float px)
+{
+    if (!s)
+        return;
+    for (; *s; s++, x += 4.0f * px) {
+        const uint16_t *g = glyph(*s);
+        if (!g)
+            continue;
+        for (int row = 0; row < 5; row++)
+            for (int col = 0; col < 3; col++)
+                if (g[row] & (4u >> col)) {
+                    float x0 = x + (float)col * px, y0 = y + (float)row * px;
+                    btn_quad(x0, y0, x0 + px, y0 + px);
+                }
+    }
+}
+
+/* Width of a text string at font-pixel size px (for centring / hit rects). */
+static float btn_text_w(const char *s, float px)
+{
+    if (!s || !*s)
+        return 0.0f;
+    return (float)strlen(s) * 4.0f * px - px;
+}
+
+/* One Android icon, centred at (cx,cy) in a button of diameter s; px is the
+ * font-pixel size (line thickness). kx,ky is the joystick knob offset (only
+ * AND_ICON_STICK uses it). All icons are thin white line shapes. */
+static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float kx, float ky)
+{
+    float r = s * 0.5f, t = px;   /* button radius, line thickness */
+    float u = s / 100.0f;         /* icon unit: 1/100 of the button diameter */
+    switch (icon) {
+    case AND_ICON_BULLET:        /* fire: a filled dot */
+        btn_circle_fill(cx, cy, r * 0.34f);
+        break;
+    case AND_ICON_CROSSHAIR:     /* aim: centre dot + four ticks */
+        btn_circle_fill(cx, cy, r * 0.10f);
+        btn_line(cx - r * 0.78f, cy, cx - r * 0.34f, cy, t);
+        btn_line(cx + r * 0.34f, cy, cx + r * 0.78f, cy, t);
+        btn_line(cx, cy - r * 0.78f, cx, cy - r * 0.34f, t);
+        btn_line(cx, cy + r * 0.34f, cx, cy + r * 0.78f, t);
+        break;
+    case AND_ICON_RUN:           /* sprint: a running figure */
+        btn_circle_fill(cx + 6 * u, cy - 26 * u, 7 * u);                       /* head */
+        btn_line(cx + 4 * u, cy - 18 * u, cx - 4 * u, cy + 4 * u, t);          /* torso */
+        btn_line(cx + 2 * u, cy - 12 * u, cx + 18 * u, cy - 20 * u, t);        /* arm back */
+        btn_line(cx + 2 * u, cy - 12 * u, cx - 14 * u, cy + 2 * u, t);         /* arm front */
+        btn_line(cx - 4 * u, cy + 4 * u, cx - 22 * u, cy + 22 * u, t);         /* leg back */
+        btn_line(cx - 4 * u, cy + 4 * u, cx + 14 * u, cy + 24 * u, t);         /* leg front */
+        break;
+    case AND_ICON_JUMP:          /* jump: an up arrow */
+        btn_line(cx, cy + 22 * u, cx, cy - 16 * u, t);
+        btn_line(cx, cy - 22 * u, cx - 16 * u, cy - 4 * u, t);
+        btn_line(cx, cy - 22 * u, cx + 16 * u, cy - 4 * u, t);
+        break;
+    case AND_ICON_HAMBURGER:     /* menu: three lines */
+        btn_line(cx - 20 * u, cy - 16 * u, cx + 20 * u, cy - 16 * u, t);
+        btn_line(cx - 20 * u, cy, cx + 20 * u, cy, t);
+        btn_line(cx - 20 * u, cy + 16 * u, cx + 20 * u, cy + 16 * u, t);
+        break;
+    case AND_ICON_STANCE:        /* stance: a standing figure */
+        btn_circle_fill(cx, cy - 24 * u, 7 * u);                              /* head */
+        btn_line(cx, cy - 16 * u, cx, cy + 10 * u, t);                         /* torso */
+        btn_line(cx, cy - 10 * u, cx - 14 * u, cy + 2 * u, t);                 /* arm L */
+        btn_line(cx, cy - 10 * u, cx + 14 * u, cy + 2 * u, t);                 /* arm R */
+        btn_line(cx, cy + 10 * u, cx - 12 * u, cy + 26 * u, t);                /* leg L */
+        btn_line(cx, cy + 10 * u, cx + 12 * u, cy + 26 * u, t);                /* leg R */
+        break;
+    case AND_ICON_RELOAD:        /* reload: a circular arrow */
+        for (int i = 0; i < 10; i++) {   /* 3/4 arc, open at the top right */
+            float a0 = 0.6f + (float)i / 10.0f * 4.4f, a1 = 0.6f + (float)(i + 1) / 10.0f * 4.4f;
+            btn_line(cx + cosf(a0) * r * 0.62f, cy + sinf(a0) * r * 0.62f,
+                     cx + cosf(a1) * r * 0.62f, cy + sinf(a1) * r * 0.62f, t);
+        }
+        btn_line(cx + r * 0.62f, cy - r * 0.62f, cx + r * 0.62f, cy - r * 0.28f, t);
+        btn_line(cx + r * 0.62f, cy - r * 0.62f, cx + r * 0.30f, cy - r * 0.62f, t);
+        break;
+    case AND_ICON_USE:           /* use: a filled pointer arrow (interact) */
+        btn_tri(cx, cy - 24 * u, cx - 14 * u, cy + 4 * u, cx + 14 * u, cy + 4 * u);
+        btn_line(cx, cy + 4 * u, cx, cy + 22 * u, t * 2.0f);
+        break;
+    case AND_ICON_WEAPON:        /* next weapon: two opposing arrows */
+        btn_line(cx - 20 * u, cy - 10 * u, cx + 14 * u, cy - 10 * u, t);
+        btn_line(cx + 20 * u, cy - 10 * u, cx + 8 * u, cy - 18 * u, t);
+        btn_line(cx + 20 * u, cy - 10 * u, cx + 8 * u, cy - 2 * u, t);
+        btn_line(cx + 20 * u, cy + 10 * u, cx - 14 * u, cy + 10 * u, t);
+        btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 2 * u, t);
+        btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 18 * u, t);
+        break;
+    case AND_ICON_STICK:         /* joystick: base ring + knob at (kx, ky) */
+        btn_circle_fill(cx + kx, cy + ky, r * 0.30f);
+        break;
+    default:
+        break;
+    }
 }
 
 void bk_buttons(const void *p)
@@ -1514,23 +1677,28 @@ void bk_buttons(const void *p)
     float px = (float)B.fb_h / 181.0f;   /* same glyph scale as the overlay */
     float bw = px;                        /* border thickness */
 
-    /* All vertices are built once into btn_verts in four contiguous groups; each
-     * group is then drawn from the start of its own vertex pointer (first = 0). */
+    /* All vertices are built once into btn_verts in contiguous groups; each
+     * group is then drawn from the start of its own vertex pointer (first = 0).
+     * Groups 1-3 are the Vita look (style 0, unchanged); groups 4-5 are the
+     * Android look (style 1): thin white circle outlines + line icons, and
+     * plain white text -- no filled body, no background, no glow. */
     btn_count = 0;
-    /* Group 1: filled bodies. */
+    /* Group 1: filled bodies (Vita only; Android buttons have no fill). */
     int g1_first = btn_count;
     for (int i = 0; i < c->n; i++) {
         const OnscreenButton *b = &c->b[i];
+        if (b->style)
+            continue;
         btn_quad(b->x, b->y, b->x + b->w, b->y + b->h);
     }
     int g1_n = btn_count - g1_first;
-    /* Groups 2a/2b: a 1-wide frame per button, idle (grey) then pressed (yellow). */
+    /* Groups 2a/2b: a 1-wide frame per button, idle (grey) then pressed (yellow). Vita only. */
     int g2_first[2], g2_n[2];
     for (int pass = 0; pass < 2; pass++) {
         g2_first[pass] = btn_count;
         for (int i = 0; i < c->n; i++) {
             const OnscreenButton *b = &c->b[i];
-            if ((int)b->pressed != pass)
+            if (b->style || (int)b->pressed != pass)
                 continue;
             float x0 = b->x, y0 = b->y, x1 = b->x + b->w, y1 = b->y + b->h;
             btn_quad(x0, y0, x1, y0 + bw);          /* top */
@@ -1540,14 +1708,49 @@ void bk_buttons(const void *p)
         }
         g2_n[pass] = btn_count - g2_first[pass];
     }
-    /* Group 3: labels. */
+    /* Group 3: labels (Vita only). */
     int g3_first = btn_count;
     for (int i = 0; i < c->n; i++) {
         const OnscreenButton *b = &c->b[i];
-        if (b->label)
+        if (!b->style && b->label)
             btn_label(b->label, b->x + b->w * 0.5f, b->y + b->h * 0.5f, px);
     }
     int g3_n = btn_count - g3_first;
+    /* Groups 4a/4b: Android circle outlines + icons (+ the pill outline), idle
+     * then pressed. Text is group 5. */
+    int g4_first[2], g4_n[2];
+    for (int pass = 0; pass < 2; pass++) {
+        g4_first[pass] = btn_count;
+        for (int i = 0; i < c->n; i++) {
+            const OnscreenButton *b = &c->b[i];
+            if (!b->style || (int)b->pressed != pass)
+                continue;
+            float cx = b->x + b->w * 0.5f, cy = b->y + b->h * 0.5f;
+            if (b->icon != AND_ICON_NONE) {
+                btn_circle_outline(cx, cy, b->w * 0.5f, bw);
+                btn_icon(b->icon, cx, cy, b->w, px, b->kx, b->ky);
+            } else if (b->pill) {
+                float x0 = b->x, y0 = b->y, x1 = b->x + b->w, y1 = b->y + b->h;
+                btn_quad(x0, y0, x1, y0 + bw);          /* top */
+                btn_quad(x0, y1 - bw, x1, y1);          /* bottom */
+                btn_quad(x0, y0, x0 + bw, y1);          /* left */
+                btn_quad(x1 - bw, y0, x1, y1);          /* right */
+            }
+        }
+        g4_n[pass] = btn_count - g4_first[pass];
+    }
+    /* Group 5: Android text labels ("Map", "Skip"), centred in the rect. */
+    int g5_first = btn_count;
+    for (int i = 0; i < c->n; i++) {
+        const OnscreenButton *b = &c->b[i];
+        if (!b->style || !b->text[0])
+            continue;
+        float tw = btn_text_w(b->text, px);
+        float tx = b->x + (b->w - tw) * 0.5f;
+        float ty = b->y + (b->h - 5.0f * px) * 0.5f;
+        btn_text(b->text, tx, ty, px);
+    }
+    int g5_n = btn_count - g5_first;
 
     glEnableClientState(GL_VERTEX_ARRAY);
     if (g1_n) {
@@ -1573,6 +1776,24 @@ void bk_buttons(const void *p)
         ptr_cache_reset();
         glColor4f(1.0f, 1.0f, 1.0f, 0.95f);
         glDrawArrays(GL_TRIANGLES, 0, g3_n);
+    }
+    if (g4_n[0]) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4_first[0] * 2]);
+        ptr_cache_reset();
+        glColor4f(1.0f, 1.0f, 1.0f, 0.55f);       /* Android idle: subtle white */
+        glDrawArrays(GL_TRIANGLES, 0, g4_n[0]);
+    }
+    if (g4_n[1]) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4_first[1] * 2]);
+        ptr_cache_reset();
+        glColor4f(1.0f, 1.0f, 1.0f, 0.90f);       /* Android pressed: brighter white */
+        glDrawArrays(GL_TRIANGLES, 0, g4_n[1]);
+    }
+    if (g5_n) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g5_first * 2]);
+        ptr_cache_reset();
+        glColor4f(1.0f, 1.0f, 1.0f, 0.85f);       /* Android text: plain white */
+        glDrawArrays(GL_TRIANGLES, 0, g5_n);
     }
     glDisable(GL_BLEND);   /* leave blend off, as every 2D path here expects on entry */
     glColor4f(1, 1, 1, 1);

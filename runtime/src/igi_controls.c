@@ -442,6 +442,50 @@ static void replace_keyboard_bindings(void)
     }
 }
 
+#if defined(__ANDROID__)
+/* Android: the on-screen buttons and the controller press pad keys (IGI_VK_*),
+ * but the pad scheme is off on Android, so those keys are bound to nothing and
+ * the buttons (and the controller's buttons) do nothing -- "nothing is mapped".
+ * The full pad scheme would fix that by REPLACING the player's keyboard
+ * bindings with the pad's defaults (replace_keyboard_bindings, with a backup),
+ * which is wrong on Android, where the Bluetooth keyboard is a real input
+ * alongside touch. Instead, add the pad key as an EXTRA binding for each
+ * action that lacks it, leaving the player's bindings untouched: the game
+ * binds every entry, so the keyboard key and the pad key both drive the
+ * action. Idempotent (an entry already there is not added again) and bounded
+ * by MAX_BINDINGS (64; the defaults are 27, the pad adds at most 17). Called
+ * at every bind for play; the bind hook below also hands the new count to the
+ * game, so the added entries are bound. */
+static void ensure_pad_bindings(void)
+{
+    for (uint32_t p = 0; p < MAX_PLAYERS; p++) {
+        uint32_t table = PLAYER_BINDINGS + p * PLAYER_STRIDE, count_at = PLAYER_COUNT + p * PLAYER_STRIDE;
+        uint32_t count = RD32(count_at);
+        if (count == 0u || count > MAX_BINDINGS)
+            continue;
+        for (unsigned a = 0; a < sizeof(pad_defaults) / sizeof(pad_defaults[0]); a++) {
+            uint32_t action = pad_defaults[a].action;
+            uint8_t code = pad_defaults[a].code;
+            if (code == IGI_VK_NONE)
+                continue;
+            int have = 0;
+            for (uint32_t i = 0; i < count && !have; i++) {
+                uint32_t e = table + i * 12u;
+                have = RD32(e) == action && RD32(e + 4u) == DEVICE_KEYBOARD && RD32(e + 8u) == code;
+            }
+            if (have || count >= MAX_BINDINGS)
+                continue;
+            uint32_t e = table + count * 12u;
+            WR32(e, action);
+            WR32(e + 4u, DEVICE_KEYBOARD);
+            WR32(e + 8u, code);
+            count++;
+            WR32(count_at, count);
+        }
+    }
+}
+#endif
+
 uint8_t igi_controls_key_for(uint32_t action)
 {
     if (!valid)
@@ -868,9 +912,19 @@ void igi_controls_probe(Ctx *c, uint32_t func, uint32_t sp)
             write_second(RD32(sp + 4u));
         break;
     case 0x004ED5E0u: { /* input: bind(port, count, table, ...) for play */
-        if (!scheme)
-            break;
         uint32_t table = RD32(sp + 12u);
+        if (!scheme) {
+#if defined(__ANDROID__)
+            /* Pad scheme off, but the touch buttons / controller still need
+             * their pad keys bound: add them as extra bindings (above) and
+             * hand the new count to bind(), so they are bound for play. */
+            ensure_pad_bindings();
+            for (uint32_t p = 0; p < MAX_PLAYERS; p++)
+                if (table == PLAYER_BINDINGS + p * PLAYER_STRIDE)
+                    WR32(sp + 8u, RD32(PLAYER_COUNT + p * PLAYER_STRIDE));
+#endif
+            break;
+        }
         replace_keyboard_bindings();
         for (uint32_t p = 0; p < MAX_PLAYERS; p++)
             if (table == PLAYER_BINDINGS + p * PLAYER_STRIDE)

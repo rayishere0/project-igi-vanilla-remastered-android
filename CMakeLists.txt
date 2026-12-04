@@ -219,8 +219,10 @@ elseif(ANDROID)
     find_library(IGI_EGL_LIB EGL)
     find_library(IGI_ANDROID_LIB android)
     find_library(IGI_LOG_LIB log)
+    # NDK MediaCodec / MediaExtractor (the intro video; android_startup.c).
+    find_library(IGI_MEDIANDK_LIB mediandk)
     target_link_libraries(${IGI_TARGET} PRIVATE igi_recomp SDL2::SDL2 GL
-        ${IGI_GLESV3_LIB} ${IGI_EGL_LIB} ${IGI_ANDROID_LIB} ${IGI_LOG_LIB} m)
+        ${IGI_GLESV3_LIB} ${IGI_EGL_LIB} ${IGI_ANDROID_LIB} ${IGI_LOG_LIB} ${IGI_MEDIANDK_LIB} m)
     # Cutscene video (Indeo 5) needs FFmpeg built for Android; without it
     # the AVI cutscenes are skipped, like the desktop build without libavcodec.
     message(STATUS "Android: AVI cutscenes skipped (FFmpeg for Android not built; see ANDROID_PLAN.md)")
