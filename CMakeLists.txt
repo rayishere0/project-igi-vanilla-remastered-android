@@ -208,6 +208,10 @@ elseif(ANDROID)
     # gl4es's CMake builds libGL.so (desktop GL on top of OpenGL ES).
     add_subdirectory("${IGI_SDL2_DIR}" "${CMAKE_BINARY_DIR}/sdl2")
     add_subdirectory("${IGI_GL4ES_DIR}" "${CMAKE_BINARY_DIR}/gl4es")
+    # gl4es builds libGL.so.1, but Gradle only packages *.so files, so the
+    # library never reaches the APK and libmain.so fails to load. Force it
+    # unversioned so the file in the APK matches what libmain.so needs.
+    set_target_properties(GL PROPERTIES SUFFIX ".so")
     # gl4es's GL/gl.h (the renderer's GL includes resolve to it).
     target_include_directories(${IGI_TARGET} PRIVATE "${IGI_GL4ES_DIR}/include")
     target_compile_definitions(${IGI_TARGET} PRIVATE GL_GLEXT_PROTOTYPES)
