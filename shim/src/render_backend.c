@@ -574,32 +574,91 @@ static void d3d_depth_range(float minz, float maxz)
  * neighbouring glyph along the edges. Such draws (texel_snap) skip the offset, so
  * each game pixel covers exactly one texel; they end up half a game pixel lower
  * and to the right. */
-static void load_screen_ortho(int texel_snap)
+/* Fit the render target's aspect inside the viewport (vx,vy,vw,vh),
+ * centred, into (*ox,*oy,*ow,*oh). The 2D rect: menus and the HUD keep
+ * the target's proportions instead of stretching. */
+static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *ow, int *oh)
 {
-    /* 2D (menus, HUD) keeps the render target's aspect. In 16:9 the
-     * viewport is wider than the 4:3 target, so mapping the full target
-     * into the full viewport stretches 2D ~1.67x horizontally (circles
-     * fat, text wide). Draw 2D in a centred aspect-preserving rect
-     * instead (uniform scale, 4:3 proportions). The 3D world is
-     * unaffected -- it never goes through here (its perspective FOV fix
-     * in apply_transforms is untouched) -- and the touch buttons use
-     * their own full-framebuffer viewport in bk_buttons. When the
-     * viewport already matches the target aspect (4:3 pillarbox), the
-     * rect is the full viewport. */
-    int vw = B.vp_w, vh = B.vp_h;
-    int vx = B.vp_x, vy = B.vp_y;
-    if ((int64_t)B.rt_w * vh != (int64_t)B.rt_h * vw) {
-        /* Fit the target aspect inside the viewport, centred. */
+    int w = vw, h = vh, x = vx, y = vy;
+    if (B.rt_w > 0 && B.rt_h > 0 && (int64_t)B.rt_w * vh != (int64_t)B.rt_h * vw) {
         if ((int64_t)vw * B.rt_h > (int64_t)vh * B.rt_w) {
             /* Viewport wider than the target: height limits. */
-            vw = (int)((int64_t)vh * B.rt_w / B.rt_h);
-            vx = B.vp_x + (B.vp_w - vw) / 2;
+            w = (int)((int64_t)vh * B.rt_w / B.rt_h);
+            x = vx + (vw - w) / 2;
         } else {
             /* Viewport taller than the target: width limits. */
-            vh = (int)((int64_t)vw * B.rt_h / B.rt_w);
-            vy = B.vp_y + (B.vp_h - vh) / 2;
+            h = (int)((int64_t)vw * B.rt_h / B.rt_w);
+            y = vy + (vh - h) / 2;
         }
     }
+    *ox = x;
+    *oy = y;
+    *ow = w;
+    *oh = h;
+}
+
+/* The 2D rect for a viewport, in GL window coordinates (y up) -- the same
+ * centred aspect-preserving rect load_screen_ortho draws in. The platform
+ * inverts this mapping so a tap lands on the menu item it covers. */
+void render_backend_2d_rect(int vx, int vy, int vw, int vh, int *x, int *y, int *w, int *h)
+{
+    fit_2d_rect(vx, vy, vw, vh, x, y, w, h);
+}
+
+/* Does this pre-transformed draw cover (approximately) the whole render
+ * target? That is the menu backdrop / full-screen 2D image: it is drawn
+ * stretched to fill the screen (Ray's menu trick), while the UI box and
+ * HUD keep the centred aspect-preserving rect. The vertex positions are
+ * pre-transformed (x/w, y/w, z/w, 1/w), so the screen point is p[0]/p[3],
+ * p[1]/p[3]. On Android the arrays are client memory (A.vbo == 0); a
+ * buffer-object draw cannot be read here and is never a backdrop. */
+static int draw_is_full_target(const DrawCmd *d)
+{
+    if (!d->L.pretransformed || d->A.vbo != 0 || d->L.pos_size != 4 || d->nv == 0 || !d->A.pos)
+        return 0;
+    if (B.rt_w <= 0 || B.rt_h <= 0)
+        return 0;
+    float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+    int stride = d->A.stride > 0 ? d->A.stride : (int)(4 * sizeof(float));
+    const char *base = (const char *)d->A.pos;
+    for (uint32_t i = 0; i < d->nv; i++) {
+        const float *p = (const float *)(base + (size_t)i * (size_t)stride);
+        float w = p[3];
+        if (w == 0.0f)
+            continue;
+        float x = p[0] / w, y = p[1] / w;
+        if (x < min_x)
+            min_x = x;
+        if (x > max_x)
+            max_x = x;
+        if (y < min_y)
+            min_y = y;
+        if (y > max_y)
+            max_y = y;
+    }
+    if (min_x > max_x)
+        return 0;
+    /* Within a couple of game pixels of every edge. */
+    return min_x <= 2.0f && max_x >= (float)B.rt_w - 2.0f && min_y <= 2.0f &&
+           max_y >= (float)B.rt_h - 2.0f;
+}
+
+static void load_screen_ortho_mode(int texel_snap, int full)
+{
+    /* 2D (menus, HUD) keeps the render target's aspect -- except a draw
+     * that covers the whole target (the menu backdrop / scenery image),
+     * which is stretched to fill the screen instead (Ray's menu trick:
+     * the background fills the screen with no black bars, while the
+     * centre UI box keeps its proportions). The 3D world is unaffected --
+     * it never goes through here (its perspective FOV fix in
+     * apply_transforms is untouched) -- and the touch buttons use their
+     * own full-framebuffer viewport in bk_buttons. When the viewport
+     * already matches the target aspect (4:3 pillarbox), the rect is the
+     * full viewport either way. */
+    int vw = B.vp_w, vh = B.vp_h;
+    int vx = B.vp_x, vy = B.vp_y;
+    if (!full)
+        fit_2d_rect(B.vp_x, B.vp_y, B.vp_w, B.vp_h, &vx, &vy, &vw, &vh);
     c_viewport(vx, vy, vw, vh);
     double off = texel_snap && (vw != B.rt_w || vh != B.rt_h) ? 0.0 : 0.5;
     float m[16];
@@ -613,6 +672,12 @@ static void load_screen_ortho(int texel_snap)
     }
     c_load_matrix(GL_PROJECTION, m);
     c_load_matrix(GL_MODELVIEW, identity_matrix);
+}
+
+/* 2D in the centred aspect-preserving rect (the UI box, HUD, text). */
+static void load_screen_ortho(int texel_snap)
+{
+    load_screen_ortho_mode(texel_snap, 0);
 }
 
 void bk_clear(const void *p)
@@ -691,7 +756,11 @@ void bk_quad(const void *p)
         glDisable(GL_ALPHA_TEST);
     }
     glDisable(GL_BLEND);
-    load_screen_ortho(0);
+    /* A blit that covers the whole render target is a backdrop (menu
+     * scenery): stretch it to fill the screen, as for a full-target 2D
+     * draw above. Any other blit is a UI element and keeps the centred
+     * aspect-preserving rect. */
+    load_screen_ortho_mode(0, q->dr.l <= 0 && q->dr.t <= 0 && q->dr.r >= B.rt_w && q->dr.b >= B.rt_h);
     float m[16];
     ortho_matrix(0, B.rt_w, B.rt_h, 0, -1, 1, m);
     c_load_matrix(GL_PROJECTION, m);
@@ -1164,7 +1233,8 @@ static void apply_states_now(const DrawCmd *d)
 static void apply_transforms(const DrawCmd *d)
 {
     if (d->L.pretransformed) {
-        load_screen_ortho(d->stage[0].tex && d->stage[0].magf == GL_NEAREST);
+        load_screen_ortho_mode(d->stage[0].tex && d->stage[0].magf == GL_NEAREST,
+                               draw_is_full_target(d));
         return;
     }
     GLint x, y;
@@ -1646,11 +1716,12 @@ static float btn_text_w(const char *s, float px)
  * AND_ICON_STICK uses it). All icons are thin white line shapes. */
 static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float kx, float ky)
 {
-    float r = s * 0.5f, t = px;   /* button radius, line thickness */
+    float r = s * 0.5f, t = px * 0.5f;   /* button radius, line thickness (half a glyph pixel, as in the reference) */
     float u = s / 100.0f;         /* icon unit: 1/100 of the button diameter */
     switch (icon) {
-    case AND_ICON_BULLET:        /* fire: a filled dot */
-        btn_circle_fill(cx, cy, r * 0.34f);
+    case AND_ICON_BULLET:        /* fire: a diagonal rifle bullet (capsule + pointed tip, up-right) */
+        btn_line(cx - 18 * u, cy + 18 * u, cx + 8 * u, cy - 8 * u, 12 * u);
+        btn_tri(cx + 12 * u, cy - 4 * u, cx + 4 * u, cy - 12 * u, cx + 24 * u, cy - 24 * u);
         break;
     case AND_ICON_CROSSHAIR:     /* aim: centre dot + four ticks */
         btn_circle_fill(cx, cy, r * 0.10f);
@@ -1659,44 +1730,49 @@ static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float 
         btn_line(cx, cy - r * 0.78f, cx, cy - r * 0.34f, t);
         btn_line(cx, cy + r * 0.34f, cx, cy + r * 0.78f, t);
         break;
-    case AND_ICON_RUN:           /* sprint: a running figure */
-        btn_circle_fill(cx + 6 * u, cy - 26 * u, 7 * u);                       /* head */
-        btn_line(cx + 4 * u, cy - 18 * u, cx - 4 * u, cy + 4 * u, t);          /* torso */
-        btn_line(cx + 2 * u, cy - 12 * u, cx + 18 * u, cy - 20 * u, t);        /* arm back */
-        btn_line(cx + 2 * u, cy - 12 * u, cx - 14 * u, cy + 2 * u, t);         /* arm front */
-        btn_line(cx - 4 * u, cy + 4 * u, cx - 22 * u, cy + 22 * u, t);         /* leg back */
-        btn_line(cx - 4 * u, cy + 4 * u, cx + 14 * u, cy + 24 * u, t);         /* leg front */
+    case AND_ICON_RUN:           /* sprint: a crouching rifleman, rifle forward (as in the reference) */
+        btn_circle_fill(cx - 8 * u, cy - 30 * u, 6 * u);                        /* head */
+        btn_line(cx - 6 * u, cy - 22 * u, cx + 8 * u, cy - 2 * u, t);           /* torso, leaning forward */
+        btn_line(cx + 6 * u, cy - 12 * u, cx - 26 * u, cy - 16 * u, t * 1.5f);  /* rifle, pointing forward */
+        btn_line(cx - 2 * u, cy - 10 * u, cx - 16 * u, cy - 14 * u, t);         /* arm to the rifle */
+        btn_line(cx + 8 * u, cy - 2 * u, cx + 22 * u, cy + 20 * u, t);          /* leg front */
+        btn_line(cx + 8 * u, cy - 2 * u, cx - 12 * u, cy + 24 * u, t);          /* leg back, kneeling */
         break;
-    case AND_ICON_JUMP:          /* jump: an up arrow */
-        btn_line(cx, cy + 22 * u, cx, cy - 16 * u, t);
-        btn_line(cx, cy - 22 * u, cx - 16 * u, cy - 4 * u, t);
-        btn_line(cx, cy - 22 * u, cx + 16 * u, cy - 4 * u, t);
+    case AND_ICON_JUMP:          /* jump: a leaping figure, mid-stride (as in the reference) */
+        btn_circle_fill(cx + 10 * u, cy - 34 * u, 6 * u);                       /* head */
+        btn_line(cx + 8 * u, cy - 26 * u, cx - 2 * u, cy + 2 * u, t);           /* torso, leaning forward */
+        btn_line(cx + 6 * u, cy - 18 * u, cx + 24 * u, cy - 8 * u, t);          /* arm front */
+        btn_line(cx + 6 * u, cy - 18 * u, cx - 14 * u, cy - 2 * u, t);          /* arm back */
+        btn_line(cx - 2 * u, cy + 2 * u, cx + 18 * u, cy + 26 * u, t);          /* leg front, extended */
+        btn_line(cx - 2 * u, cy + 2 * u, cx - 20 * u, cy + 28 * u, t);          /* leg back */
         break;
     case AND_ICON_HAMBURGER:     /* menu: three lines */
         btn_line(cx - 20 * u, cy - 16 * u, cx + 20 * u, cy - 16 * u, t);
         btn_line(cx - 20 * u, cy, cx + 20 * u, cy, t);
         btn_line(cx - 20 * u, cy + 16 * u, cx + 20 * u, cy + 16 * u, t);
         break;
-    case AND_ICON_STANCE:        /* stance: a standing figure */
-        btn_circle_fill(cx, cy - 24 * u, 7 * u);                              /* head */
-        btn_line(cx, cy - 16 * u, cx, cy + 10 * u, t);                         /* torso */
-        btn_line(cx, cy - 10 * u, cx - 14 * u, cy + 2 * u, t);                 /* arm L */
-        btn_line(cx, cy - 10 * u, cx + 14 * u, cy + 2 * u, t);                 /* arm R */
-        btn_line(cx, cy + 10 * u, cx - 12 * u, cy + 26 * u, t);                /* leg L */
-        btn_line(cx, cy + 10 * u, cx + 12 * u, cy + 26 * u, t);                /* leg R */
+    case AND_ICON_STANCE:        /* stance: a standing figure (larger, as in the reference) */
+        btn_circle_fill(cx, cy - 36 * u, 7 * u);                              /* head */
+        btn_line(cx, cy - 28 * u, cx, cy + 12 * u, t);                         /* torso */
+        btn_line(cx, cy - 18 * u, cx - 18 * u, cy + 2 * u, t);                 /* arm L */
+        btn_line(cx, cy - 18 * u, cx + 18 * u, cy + 2 * u, t);                 /* arm R */
+        btn_line(cx, cy + 12 * u, cx - 16 * u, cy + 44 * u, t);                /* leg L */
+        btn_line(cx, cy + 12 * u, cx + 16 * u, cy + 44 * u, t);                /* leg R */
         break;
-    case AND_ICON_RELOAD:        /* reload: a circular arrow */
-        for (int i = 0; i < 10; i++) {   /* 3/4 arc, open at the top right */
-            float a0 = 0.6f + (float)i / 10.0f * 4.4f, a1 = 0.6f + (float)(i + 1) / 10.0f * 4.4f;
-            btn_line(cx + cosf(a0) * r * 0.62f, cy + sinf(a0) * r * 0.62f,
-                     cx + cosf(a1) * r * 0.62f, cy + sinf(a1) * r * 0.62f, t);
-        }
-        btn_line(cx + r * 0.62f, cy - r * 0.62f, cx + r * 0.62f, cy - r * 0.28f, t);
-        btn_line(cx + r * 0.62f, cy - r * 0.62f, cx + r * 0.30f, cy - r * 0.62f, t);
+    case AND_ICON_RELOAD:        /* reload: three slanted bars + a small arrow (as in the reference) */
+        btn_line(cx - 16 * u, cy - 18 * u, cx - 12 * u, cy + 18 * u, t * 1.5f);
+        btn_line(cx - 2 * u, cy - 18 * u, cx + 2 * u, cy + 18 * u, t * 1.5f);
+        btn_line(cx + 12 * u, cy - 18 * u, cx + 16 * u, cy + 18 * u, t * 1.5f);
+        btn_line(cx + 14 * u, cy - 24 * u, cx + 24 * u, cy - 30 * u, t);
+        btn_line(cx + 24 * u, cy - 30 * u, cx + 24 * u, cy - 20 * u, t);
         break;
-    case AND_ICON_USE:           /* use: a filled pointer arrow (interact) */
-        btn_tri(cx, cy - 24 * u, cx - 14 * u, cy + 4 * u, cx + 14 * u, cy + 4 * u);
-        btn_line(cx, cy + 4 * u, cx, cy + 22 * u, t * 2.0f);
+    case AND_ICON_USE:           /* use: a door with an arrow leaving to the right (as in the reference) */
+        btn_line(cx - 16 * u, cy - 22 * u, cx - 16 * u, cy + 22 * u, t);        /* door, left edge */
+        btn_line(cx - 16 * u, cy - 22 * u, cx + 4 * u, cy - 22 * u, t);         /* door, top */
+        btn_line(cx - 16 * u, cy + 22 * u, cx + 4 * u, cy + 22 * u, t);         /* door, bottom */
+        btn_line(cx - 4 * u, cy, cx + 20 * u, cy, t);                           /* arrow shaft */
+        btn_line(cx + 20 * u, cy, cx + 10 * u, cy - 8 * u, t);                  /* arrowhead */
+        btn_line(cx + 20 * u, cy, cx + 10 * u, cy + 8 * u, t);
         break;
     case AND_ICON_WEAPON:        /* next weapon: two opposing arrows */
         btn_line(cx - 20 * u, cy - 10 * u, cx + 14 * u, cy - 10 * u, t);
@@ -1706,8 +1782,8 @@ static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float 
         btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 2 * u, t);
         btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 18 * u, t);
         break;
-    case AND_ICON_STICK:         /* joystick: base ring + knob at (kx, ky) */
-        btn_circle_fill(cx + kx, cy + ky, r * 0.30f);
+    case AND_ICON_STICK:         /* joystick: a solid white dot (the knob); no ring in the reference */
+        btn_circle_fill(cx + kx, cy + ky, r * 0.95f);
         break;
     default:
         break;
@@ -1741,6 +1817,9 @@ void bk_buttons(const void *p)
     c_load_matrix(GL_MODELVIEW, identity_matrix);
     float px = (float)B.fb_h / 181.0f;   /* same glyph scale as the overlay */
     float bw = px;                        /* border thickness */
+    float abw = px * 0.5f;                /* Android outline thickness: the reference's circle
+                                           * outlines and icon strokes are about half a glyph
+                                           * pixel (~2 px on a 720p screen), not a full one */
 
     /* All vertices are built once into btn_verts in contiguous groups; each
      * group is then drawn from the start of its own vertex pointer (first = 0).
@@ -1792,14 +1871,18 @@ void bk_buttons(const void *p)
                 continue;
             float cx = b->x + b->w * 0.5f, cy = b->y + b->h * 0.5f;
             if (b->icon != AND_ICON_NONE) {
-                btn_circle_outline(cx, cy, b->w * 0.5f, bw);
+                /* The ring is only on the round buttons (fire, aim, use, jump,
+                 * sprint, reload, weapon). The hamburger, the stance figure
+                 * and the joystick are bare in the reference -- no ring. */
+                if (b->ring)
+                    btn_circle_outline(cx, cy, b->w * 0.5f, abw);
                 btn_icon(b->icon, cx, cy, b->w, px, b->kx, b->ky);
             } else if (b->pill) {
                 float x0 = b->x, y0 = b->y, x1 = b->x + b->w, y1 = b->y + b->h;
-                btn_quad(x0, y0, x1, y0 + bw);          /* top */
-                btn_quad(x0, y1 - bw, x1, y1);          /* bottom */
-                btn_quad(x0, y0, x0 + bw, y1);          /* left */
-                btn_quad(x1 - bw, y0, x1, y1);          /* right */
+                btn_quad(x0, y0, x1, y0 + abw);          /* top */
+                btn_quad(x0, y1 - abw, x1, y1);          /* bottom */
+                btn_quad(x0, y0, x0 + abw, y1);          /* left */
+                btn_quad(x1 - abw, y0, x1, y1);          /* right */
             }
         }
         g4_n[pass] = btn_count - g4_first[pass];

@@ -311,6 +311,8 @@ typedef struct AndroidVideo {
     int color_format;
     int64_t duration_us;
     SDL_AudioDeviceID audio_dev;
+    int audio_shared;            /* feeding the game's device via dsound_intro_feed (never close it) */
+    int audio_open_tried;        /* the device open was attempted once; do not retry every drain */
     int audio_rate, audio_channels, audio_float;
     SDL_AudioSpec audio_have;    /* device format actually obtained */
     SDL_AudioCVT audio_cvt;      /* decoder PCM -> device format */
@@ -616,6 +618,8 @@ static void startup_video_close(AndroidVideo *vid)
      * proof. */
     if (vid->acodec && vid->audio_queued == 0)
         rt_log("startup: intro audio never flowed (decoder ran, 0 buffers queued)");
+    if (vid->audio_shared)
+        dsound_intro_flush();
     if (vid->audio_dev) {
         SDL_CloseAudioDevice(vid->audio_dev);
         vid->audio_dev = 0;
@@ -683,35 +687,53 @@ static void startup_video_drain_audio(AndroidVideo *vid)
         size_t sz = 0;
         uint8_t *buf = AMediaCodec_getOutputBuffer(vid->acodec, (size_t)out, &sz);
         if (buf && info.size > 0) {
-            if (!vid->audio_dev) {
-                /* Open the device letting SDL negotiate: the decoder's exact
-                 * rate/format is not always available on Android (AAudio /
-                 * OpenSL ES may only offer the device's native rate), and
-                 * with allowed_changes=0 the open failed silently, so the
-                 * decoder's audio was drained and thrown away -- video
-                 * played, no sound. The obtained spec is kept so the PCM
-                 * can be converted to it below. */
-                SDL_AudioSpec want;
-                memset(&want, 0, sizeof(want));
-                want.freq = vid->audio_rate > 0 ? vid->audio_rate : 44100;
-                want.format = AUDIO_S16SYS;
-                want.channels = (uint8_t)(vid->audio_channels > 0 ? vid->audio_channels : 2);
-                want.samples = 4096;
-                vid->audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &vid->audio_have,
-                    SDL_AUDIO_ALLOW_FREQUENCY_CHANGE | SDL_AUDIO_ALLOW_FORMAT_CHANGE |
-                    SDL_AUDIO_ALLOW_CHANNELS_CHANGE);
-                if (!vid->audio_dev) {
-                    rt_log("startup: SDL_OpenAudioDevice failed: %s", SDL_GetError());
-                } else {
-                    rt_log("startup: intro audio device: %d Hz, %d ch, fmt %d (decoder %d Hz, %d ch)",
+            if (!vid->audio_dev && !vid->audio_shared && !vid->audio_open_tried) {
+                /* The audio device is opened at most once. The old code
+                 * retried SDL_OpenAudioDevice on every audio buffer, and
+                 * the failure ("Audio device already open") spammed
+                 * hundreds of times through the video. Prefer the game's
+                 * device: dsound already owns the one SDL device on
+                 * Android, with a callback, so a second
+                 * SDL_OpenAudioDevice can never succeed -- and
+                 * SDL_QueueAudio on a callback device would fail too.
+                 * The intro feeds dsound's mixer instead (shared). */
+                vid->audio_open_tried = 1;
+                SDL_AudioDeviceID game_dev = dsound_audio_device(&vid->audio_have);
+                if (game_dev) {
+                    vid->audio_shared = 1;
+                    rt_log("startup: intro audio using shared game device (%d Hz, %d ch, fmt %d)",
                            (int)vid->audio_have.freq, (int)vid->audio_have.channels,
-                           (int)vid->audio_have.format,
-                           vid->audio_rate, vid->audio_channels);
-                    SDL_PauseAudioDevice(vid->audio_dev, 0);
+                           (int)vid->audio_have.format);
+                    SDL_PauseAudioDevice(game_dev, 0);   /* make sure it is running */
+                } else {
+                    /* No game device yet: open our own, once only,
+                     * letting SDL negotiate (the decoder's exact
+                     * rate/format is not always available on Android). */
+                    SDL_AudioSpec want;
+                    memset(&want, 0, sizeof(want));
+                    want.freq = vid->audio_rate > 0 ? vid->audio_rate : 44100;
+                    want.format = AUDIO_S16SYS;
+                    want.channels = (uint8_t)(vid->audio_channels > 0 ? vid->audio_channels : 2);
+                    want.samples = 4096;
+                    vid->audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &vid->audio_have,
+                        SDL_AUDIO_ALLOW_FREQUENCY_CHANGE | SDL_AUDIO_ALLOW_FORMAT_CHANGE |
+                        SDL_AUDIO_ALLOW_CHANNELS_CHANGE);
+                    if (!vid->audio_dev) {
+                        rt_log("startup: SDL_OpenAudioDevice failed: %s", SDL_GetError());
+                    } else {
+                        rt_log("startup: intro audio device: %d Hz, %d ch, fmt %d (decoder %d Hz, %d ch)",
+                               (int)vid->audio_have.freq, (int)vid->audio_have.channels,
+                               (int)vid->audio_have.format,
+                               vid->audio_rate, vid->audio_channels);
+                        SDL_PauseAudioDevice(vid->audio_dev, 0);
+                    }
+                }
+                if (vid->audio_dev || vid->audio_shared) {
                     /* Build the decoder-PCM -> device-format conversion.
                      * The decoder gives s16 (or float, converted to s16
                      * below) at audio_rate/audio_channels; the device may
-                     * have given back something else. */
+                     * have given back something else (the shared device
+                     * is float). */
                     int src_rate = vid->audio_rate > 0 ? vid->audio_rate : 44100;
                     int src_ch = vid->audio_channels > 0 ? vid->audio_channels : 2;
                     memset(&vid->audio_cvt, 0, sizeof(vid->audio_cvt));
@@ -723,7 +745,7 @@ static void startup_video_drain_audio(AndroidVideo *vid)
                         rt_log("startup: SDL_BuildAudioCVT failed: %s", SDL_GetError());
                 }
             }
-            if (vid->audio_dev) {
+            if (vid->audio_dev || vid->audio_shared) {
                 const uint8_t *pcm = buf + info.offset;
                 uint32_t pcm_len = (uint32_t)info.size;
                 int16_t *tmp = NULL;
@@ -744,26 +766,66 @@ static void startup_video_drain_audio(AndroidVideo *vid)
                     }
                 }
                 if (pcm_len > 0) {
+                    /* Convert decoder PCM to the device's format. */
+                    const uint8_t *out_pcm = pcm;
+                    uint32_t out_len = pcm_len;
+                    uint8_t *conv = NULL;
                     if (vid->audio_cvt_built) {
-                        /* Convert decoder PCM to the device's format. */
                         uint32_t cap = pcm_len * (uint32_t)vid->audio_cvt.len_mult;
-                        uint8_t *conv = (uint8_t *)malloc(cap);
+                        conv = (uint8_t *)malloc(cap);
                         if (conv) {
                             vid->audio_cvt.buf = conv;
                             vid->audio_cvt.len = (int)pcm_len;
                             memcpy(conv, pcm, pcm_len);
                             if (SDL_ConvertAudio(&vid->audio_cvt) == 0) {
-                                SDL_QueueAudio(vid->audio_dev, vid->audio_cvt.buf,
-                                               (uint32_t)vid->audio_cvt.len_cvt);
+                                out_pcm = conv;
+                                out_len = (uint32_t)vid->audio_cvt.len_cvt;
+                            } else {
+                                out_len = 0;
+                            }
+                            vid->audio_cvt.buf = NULL;
+                        } else {
+                            out_len = 0;
+                        }
+                    }
+                    if (out_len > 0) {
+                        if (vid->audio_shared) {
+                            /* The shared device takes float stereo at its
+                             * rate: hand the converted PCM to dsound's
+                             * mixer (it owns the only SDL device). The
+                             * CVT above converted s16 to the shared
+                             * device's format (float); if no CVT was
+                             * needed, the PCM is still s16 and is
+                             * converted here. */
+                            const float *fpcm = NULL;
+                            int fframes = 0;
+                            float *ftmp = NULL;
+                            int ch = vid->audio_have.channels > 0 ? vid->audio_have.channels : 2;
+                            if (vid->audio_cvt_built && vid->audio_have.format == AUDIO_F32SYS) {
+                                fpcm = (const float *)out_pcm;
+                                fframes = (int)(out_len / (sizeof(float) * (size_t)ch));
+                            } else {
+                                int total = (int)(out_len / sizeof(int16_t));
+                                ftmp = (float *)malloc((size_t)total * sizeof(float));
+                                if (ftmp) {
+                                    const int16_t *s16 = (const int16_t *)out_pcm;
+                                    for (int k = 0; k < total; k++)
+                                        ftmp[k] = (float)s16[k] * (1.0f / 32768.0f);
+                                    fpcm = ftmp;
+                                    fframes = total / ch;
+                                }
+                            }
+                            if (fpcm && fframes > 0) {
+                                dsound_intro_feed(fpcm, fframes);
                                 vid->audio_queued++;
                             }
-                            free(conv);
-                            vid->audio_cvt.buf = NULL;
+                            free(ftmp);
+                        } else if (vid->audio_dev) {
+                            SDL_QueueAudio(vid->audio_dev, out_pcm, out_len);
+                            vid->audio_queued++;
                         }
-                    } else {
-                        SDL_QueueAudio(vid->audio_dev, pcm, pcm_len);
-                        vid->audio_queued++;
                     }
+                    free(conv);
                     if (vid->audio_queued == 1)
                         rt_log("startup: intro audio flowing (%d Hz)", vid->audio_rate);
                 }

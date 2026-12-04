@@ -2,6 +2,7 @@
 #ifndef IGI_PLATFORM_H
 #define IGI_PLATFORM_H
 
+#include <SDL.h>
 #include <stdint.h>
 
 void platform_init(void);
@@ -13,6 +14,18 @@ void platform_shutdown(void);
 /* Pause (1) or resume (0) the audio device (dsound.c). Used by the Vita suspend
  * handler to stop feeding the audio hardware while the system is asleep. */
 void dsound_audio_pause(int pause);
+/* The SDL audio device the game already opened (0 if none), and its obtained
+ * spec in *spec (when non-NULL). The startup intro video shares this device:
+ * SDL allows only one open device on Android, and this one has a callback,
+ * so SDL_QueueAudio on it would fail; the intro feeds dsound_intro_feed
+ * instead and the mixer adds it to the stream. */
+SDL_AudioDeviceID dsound_audio_device(SDL_AudioSpec *spec);
+/* Hand decoded intro-video PCM (float, stereo, 44100 Hz) to the game's
+ * mixer; it is added to the audio stream. Drops frames when the feed
+ * runs ahead of the mixer. Thread-safe (single producer / consumer). */
+void dsound_intro_feed(const float *pcm, int frames);
+/* Drop any buffered intro audio (video skipped or ended). */
+void dsound_intro_flush(void);
 
 /* Switch the game's back-buffer resolution; creates the GL context on first use. */
 void platform_set_video_mode(int w, int h);

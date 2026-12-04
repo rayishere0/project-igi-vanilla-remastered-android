@@ -276,9 +276,16 @@ void platform_capture_mouse(int on)
 
 /* ---- mouse -------------------------------------------------------------- */
 
-/* Drawable (screen) pixels -> game resolution, through the game image's
- * place in the drawable (the renderer's viewport; full screen when the
- * first frame has not been presented yet). */
+/* Drawable (screen) pixels -> game resolution, through the 2D rect the
+ * menu is drawn in (the renderer's centred aspect-preserving rect inside
+ * the viewport; full screen when the first frame has not been presented
+ * yet). The menu is drawn in that rect, NOT in the full drawable, so a
+ * tap must be mapped through it: mapping through the full drawable put
+ * the target up to 128 game pixels off at the left/right edges on a
+ * 2400x1080 screen (the rect starts 480 drawable pixels in), and the
+ * closed-loop seek then converged the cursor onto the wrong point -- the
+ * tap landed on a neighbouring item or empty space. That was the whole
+ * of PR #5's remaining clicking error. */
 static void to_game(int dx, int dy, int32_t *gx, int32_t *gy)
 {
     int dw, dh;
@@ -300,8 +307,19 @@ static void to_game(int dx, int dy, int32_t *gx, int32_t *gy)
         vh = dh;
         vx = vy = 0;
     }
-    int x = (int)((int64_t)(dx - vx) * mode_w / vw);
-    int y = (int)((int64_t)(dy - vy) * mode_h / vh);
+    /* The 2D rect inside that viewport (GL coords, y up); to_game works in
+     * drawable coords (y down), so its top edge is dh - (ry + rh). */
+    int rx = vx, ry = vy, rw = vw, rh = vh;
+    render_backend_2d_rect(vx, vy, vw, vh, &rx, &ry, &rw, &rh);
+    if (rw <= 0 || rh <= 0) {
+        rx = vx;
+        ry = vy;
+        rw = vw;
+        rh = vh;
+    }
+    int ry_top = dh - (ry + rh);
+    int x = (int)((int64_t)(dx - rx) * mode_w / rw);
+    int y = (int)((int64_t)(dy - ry_top) * mode_h / rh);
     *gx = x < 0 ? 0 : x >= mode_w ? mode_w - 1 : x;
     *gy = y < 0 ? 0 : y >= mode_h ? mode_h - 1 : y;
 }
@@ -356,6 +374,7 @@ enum AndroidButtonKind { ABK_PAD, ABK_MOUSE, ABK_KEY, ABK_STICK };
 typedef struct AndroidButtonDef {
     uint8_t icon;       /* AND_ICON_* (render_backend.h), 0 = text only */
     uint8_t pill;       /* text in a thin outline ("Skip"); 0 = bare text ("Map") */
+    uint8_t ring;       /* draw the thin circle outline around the icon (0 = bare icon: hamburger, stance, joystick) */
     const char *text;   /* "Map", "Skip", or NULL for icon buttons */
     float cx, cy;       /* centre, fractions of drawable width / height */
     float d;            /* diameter, fraction of drawable height (0 = text-sized) */
@@ -365,29 +384,34 @@ typedef struct AndroidButtonDef {
     uint8_t dik;        /* ABK_KEY: the DirectInput code (Escape) */
 } AndroidButtonDef;
 /* Layout (landscape, fractions of the drawable), measured 1:1 from the
- * reference image-18d6a48c.png (the snowy-mission phone shot): hamburger
- * top-left; "Map" top-right; bottom-left a small white-circle joystick
- * with the stance figure to its left, both near the bottom edge; right
- * side a LARGE fire circle (bullet) with the aim crosshair above it on
- * the right edge and the sprint running-man below it on the right edge;
- * a small bottom-right cluster along the very bottom edge (reload, use,
- * jump, next weapon). Fire is the largest button; the joystick is a small
- * plain circle. Skip shares Map's top-right spot but never shows at the
- * same time. (Use/weapon positions are estimated -- the reference shows
- * the cluster but those two icons are not individually distinct.) */
+ * reference image-94cd741d.png (the snowy-mission phone shot) by visual
+ * grounding (game-screen bounds TL (33,189) BR (967,944) in 0-1000 space;
+ * centre fraction = (x-33)/934, (y-189)/755; diameters from the measured
+ * bounding boxes, width-based, as a fraction of drawable height).
+ * Hamburger top-left (bare lines, no ring); "Map" top-right (bare text);
+ * bottom-left a small white-circle joystick with the stance figure to its
+ * left (bare figure, no ring), both near the bottom edge; right side a
+ * LARGE fire circle (diagonal bullet) with the aim crosshair above it and
+ * the door/use icon above that on the right edge at mid-height, and the
+ * jump figure below the aim; a small bottom-right cluster along the very
+ * bottom edge (next weapon, reload, sprint). Fire is the largest button;
+ * the joystick is a small plain filled circle. Skip shares Map's top-right
+ * spot but never shows at the same time. (Sprint/jump resolved by a second
+ * grounding pass: jump is the mid-right figure below aim, NOT in the bottom
+ * row; the bottom row is weapon, reload, sprint.) */
 static const AndroidButtonDef android_buttons[AB_COUNT] = {
-    { AND_ICON_HAMBURGER, 0, NULL,   0.034f, 0.072f, 0.050f, ABK_KEY,   0,              0, DIK_ESCAPE },   /* menu */
-    { AND_ICON_NONE,      0, "Map",  0.920f, 0.080f, 0.0f,   ABK_PAD,   PAD_DPAD_RIGHT, 0, 0 },          /* map */
-    { AND_ICON_STICK,     0, NULL,   0.141f, 0.839f, 0.085f, ABK_STICK, 0,              0, 0 },          /* joystick */
-    { AND_ICON_STANCE,    0, NULL,   0.055f, 0.888f, 0.060f, ABK_PAD,   PAD_L,          0, 0 },          /* stance */
-    { AND_ICON_BULLET,    0, NULL,   0.862f, 0.703f, 0.150f, ABK_PAD,   PAD_R,          0, 0 },          /* fire */
-    { AND_ICON_CROSSHAIR, 0, NULL,   0.955f, 0.622f, 0.090f, ABK_MOUSE, 0,              1, 0 },          /* aim */
-    { AND_ICON_RUN,       0, NULL,   0.964f, 0.756f, 0.075f, ABK_PAD,   PAD_DPAD_DOWN,  0, 0 },          /* sprint */
-    { AND_ICON_JUMP,      0, NULL,   0.916f, 0.944f, 0.070f, ABK_PAD,   PAD_CROSS,      0, 0 },          /* jump */
-    { AND_ICON_RELOAD,    0, NULL,   0.795f, 0.955f, 0.070f, ABK_PAD,   PAD_SQUARE,     0, 0 },          /* reload */
-    { AND_ICON_USE,       0, NULL,   0.855f, 0.950f, 0.070f, ABK_PAD,   PAD_CIRCLE,     0, 0 },          /* use */
-    { AND_ICON_WEAPON,    0, NULL,   0.960f, 0.880f, 0.070f, ABK_PAD,   PAD_TRIANGLE,   0, 0 },          /* weapon */
-    { AND_ICON_NONE,      1, "Skip", 0.920f, 0.080f, 0.0f,   ABK_KEY,   0,              0, DIK_ESCAPE },   /* skip */
+    { AND_ICON_HAMBURGER, 0, 0, NULL,   0.030f, 0.061f, 0.050f, ABK_KEY,   0,              0, DIK_ESCAPE },   /* menu */
+    { AND_ICON_NONE,      0, 0, "Map",  0.927f, 0.073f, 0.0f,   ABK_PAD,   PAD_DPAD_RIGHT, 0, 0 },          /* map */
+    { AND_ICON_STICK,     0, 0, NULL,   0.139f, 0.877f, 0.063f, ABK_STICK, 0,              0, 0 },          /* joystick */
+    { AND_ICON_STANCE,    0, 0, NULL,   0.055f, 0.885f, 0.140f, ABK_PAD,   PAD_L,          0, 0 },          /* stance */
+    { AND_ICON_BULLET,    0, 1, NULL,   0.867f, 0.758f, 0.133f, ABK_PAD,   PAD_R,          0, 0 },          /* fire */
+    { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.961f, 0.645f, 0.093f, ABK_MOUSE, 0,              1, 0 },          /* aim */
+    { AND_ICON_RUN,       0, 1, NULL,   0.920f, 0.947f, 0.085f, ABK_PAD,   PAD_DPAD_DOWN,  0, 0 },          /* sprint */
+    { AND_ICON_JUMP,      0, 1, NULL,   0.970f, 0.795f, 0.079f, ABK_PAD,   PAD_CROSS,      0, 0 },          /* jump */
+    { AND_ICON_RELOAD,    0, 1, NULL,   0.855f, 0.948f, 0.079f, ABK_PAD,   PAD_SQUARE,     0, 0 },          /* reload */
+    { AND_ICON_USE,       0, 1, NULL,   0.962f, 0.493f, 0.086f, ABK_PAD,   PAD_CIRCLE,     0, 0 },          /* use */
+    { AND_ICON_WEAPON,    0, 1, NULL,   0.798f, 0.947f, 0.079f, ABK_PAD,   PAD_TRIANGLE,   0, 0 },          /* weapon */
+    { AND_ICON_NONE,      1, 0, "Skip", 0.927f, 0.073f, 0.0f,   ABK_KEY,   0,              0, DIK_ESCAPE },   /* skip */
 };
 
 typedef struct AndroidButtonRect {
@@ -511,6 +535,7 @@ static void android_button_to_cmd(int id, OnscreenButton *b)
     b->style = 1;
     b->icon = d->icon;
     b->pill = d->pill;
+    b->ring = d->ring;
     if (d->text)
         strncpy(b->text, d->text, sizeof(b->text) - 1);
     if (id == AB_STICK) {
@@ -671,6 +696,9 @@ static float menu_acc_x, menu_acc_y;
 static int menu_click_pending;
 static int menu_click_x, menu_click_y;
 static int menu_click_wait;
+/* A seek step is posted and the cursor has not yet visibly moved from it. */
+static int menu_seek_posted;
+static int32_t menu_seek_from_x, menu_seek_from_y;
 
 static void front_menu_reset(void)
 {
@@ -679,6 +707,26 @@ static void front_menu_reset(void)
     menu_active = menu_clicking = menu_moved = menu_frames = 0;
     menu_acc_x = menu_acc_y = 0.0f;
     menu_click_pending = menu_click_wait = 0;
+    menu_seek_posted = 0;
+}
+
+/* Press the live widget under a tap point (game coords), if any. Returns 1
+ * if a widget was pressed. The widget rects are the game's own clickable
+ * areas (igi_menu_widgets), so this is exact -- it needs no pixel-perfect
+ * cursor and cannot land on the wrong item. The D-pad presses widgets
+ * this way (the -7 command field); the tap does the same. */
+static int menu_tap_activate(int32_t gx, int32_t gy)
+{
+    IgiMenuWidget v[64];
+    int focus = -1;
+    int n = igi_menu_widgets(v, 64, &focus);
+    for (int i = 0; i < n; i++) {
+        if (gx >= v[i].x && gx < v[i].x + v[i].w && gy >= v[i].y && gy < v[i].y + v[i].h) {
+            igi_menu_activate_widget(v[i].widget);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* One closed-loop step steering the menu cursor toward (gx, gy) in game
@@ -693,8 +741,21 @@ static int menu_seek_step(int32_t gx, int32_t gy)
         cx = g_mouse.x;
         cy = g_mouse.y;
     }
-    cx += g_mouse.dx;   /* motion posted but not yet read by the game */
-    cy += g_mouse.dy;
+    /* Wait until the last step's motion has actually moved the cursor
+     * before posting the next one. The menu scales the motion it reads
+     * and reads it a frame after it moves, so posting again too early
+     * stacks deltas and the cursor shoots past the target -- PR #5's
+     * seek posted every poll, which is why taps still landed off-target
+     * even once the target point was right. The correction is measured
+     * against the game's OWN cursor, not the effective position (cursor
+     * + pending delta): a posted delta does not move the cursor by that
+     * much, so the prediction was wrong. This is the same rule
+     * pad_input.c menu_seek follows for the D-pad. */
+    if (menu_seek_posted) {
+        if (g_mouse.dx || g_mouse.dy || (cx == menu_seek_from_x && cy == menu_seek_from_y))
+            return 0;   /* still in flight */
+        menu_seek_posted = 0;
+    }
     int32_t ex = gx - cx, ey = gy - cy;
     if ((ex < 0 ? -ex : ex) <= 2 && (ey < 0 ? -ey : ey) <= 2)
         return 1;
@@ -707,6 +768,9 @@ static int menu_seek_step(int32_t gx, int32_t gy)
     g_mouse.dy += dy;
     g_mouse.x = cx + dx;
     g_mouse.y = cy + dy;
+    menu_seek_from_x = cx;
+    menu_seek_from_y = cy;
+    menu_seek_posted = 1;
     post_mouse_move();
     return 0;
 }
@@ -733,7 +797,16 @@ static void front_menu_touch(const TouchReport *t, int computer)
             menu_frames <= TAP_FRAMES && (computer ? igi_computer_active() : !pad_capturing_key())) {
             int32_t gx, gy;
             to_game(menu_last_x, menu_last_y, &gx, &gy);
-            if (menu_seek_step(gx, gy)) {
+            /* Exact tap: on a real menu, if the tap point is inside a live
+             * widget, press that widget directly (menu_tap_activate) -- no
+             * cursor steering, so a tap on a small button cannot land on
+             * its neighbour. Otherwise steer the cursor there and click
+             * once it arrives (deferred if it is still travelling). The
+             * map computer keeps the old path: its tabs are clicked with
+             * its own cursor, not with widget activation. */
+            if (!computer && menu_tap_activate(gx, gy)) {
+                /* pressed; nothing more to do */
+            } else if (menu_seek_step(gx, gy)) {
                 pad_mouse_button(0, 1);
                 tap_click = TAP_CLICK_HOLD;
             } else {
@@ -754,6 +827,7 @@ static void front_menu_touch(const TouchReport *t, int computer)
         menu_moved = menu_frames = 0;
         menu_acc_x = menu_acc_y = 0.0f;
         menu_click_pending = 0;   /* a new touch supersedes a deferred tap */
+        menu_seek_posted = 0;     /* ... and any seek step still in flight */
     }
     if (!computer) {
         /* Menus keep their own cursor and move it only by relative
@@ -1064,7 +1138,7 @@ static void front_touch(void)
             pad_mouse_button(0, 1);
             tap_click = TAP_CLICK_HOLD;
             menu_click_pending = 0;
-        } else if (++menu_click_wait > 30) {
+        } else if (++menu_click_wait > 60) {
             menu_click_pending = 0;
         }
     }
