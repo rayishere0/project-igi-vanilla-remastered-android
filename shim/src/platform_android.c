@@ -26,7 +26,7 @@
  * sprint, and the bottom-right cluster (jump, reload, use, next weapon),
  * plus a Skip button top-right during cutscenes. When the buttons are on
  * (igi.cfg onscreen_buttons=, default 1), the joystick replaces the SPLIT
- * left-half stick and any finger not on a button aims (drag-to-look). */
+ * left-half stick and any finger not on a button aims (drag-to-look).
  *
  * Suspend / resume mirrors the Vita: on SDL_APP_WILLENTERBACKGROUND the
  * audio is paused and the game loop parks at the input checkpoint (no new

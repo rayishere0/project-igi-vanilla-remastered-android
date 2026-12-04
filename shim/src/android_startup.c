@@ -36,11 +36,13 @@
 
 #include "android_startup.h"
 #include "platform.h"          /* platform_gl_init/release, drawable size, swap */
+#include <GL/gl.h>
 #include "render_backend.h"    /* bk_params, bk_buttons, FrameParams, ButtonsCmd */
 #include "runtime.h"           /* rt_log */
 #include <SDL.h>
 #include <SDL_system.h>        /* SDL_AndroidGetActivity, SDL_AndroidGetJNIEnv */
 #include <android/asset_manager.h>
+#include <android/asset_manager_jni.h>
 #include <jni.h>
 #include <math.h>
 #include <media/NdkMediaCodec.h>
