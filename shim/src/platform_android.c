@@ -20,6 +20,14 @@
  *     follows the Vita's front_touch logic (shim/src/platform_vita.c).
  *   - Bluetooth / USB mouse: relative motion and buttons, like the desktop.
  *
+ * Phase 2 (on-screen touch buttons + Skip, below): the visible controls,
+ * drawn by the game's own HUD (bk_buttons style 1) and hit-tested against
+ * the same rects -- hamburger/menu, Map, joystick + stance, fire, aim,
+ * sprint, and the bottom-right cluster (jump, reload, use, next weapon),
+ * plus a Skip button top-right during cutscenes. When the buttons are on
+ * (igi.cfg onscreen_buttons=, default 1), the joystick replaces the SPLIT
+ * left-half stick and any finger not on a button aims (drag-to-look). */
+ *
  * Suspend / resume mirrors the Vita: on SDL_APP_WILLENTERBACKGROUND the
  * audio is paused and the game loop parks at the input checkpoint (no new
  * GPU work while backgrounded); on SDL_APP_DIDENTERFOREGROUND it resumes
@@ -27,6 +35,7 @@
 #if defined(__ANDROID__)
 #include "platform.h"
 #include "android_settings.h"
+#include "android_startup.h"
 #include "bench.h"
 #include "igi_fixes.h"
 #include "pad_input.h"
@@ -35,6 +44,7 @@
 #include "runtime.h"
 
 #include <SDL.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,7 +86,9 @@ static int front_touch_on = 1;
 static int touch_mode = PAD_TOUCH_DRAG;
 static float stick_sensitivity = 1.0f;
 /* Phase 2: the visible on-screen buttons (drawn by the game's own HUD).
- * Off in Phase 1; the renderer already has the bk_buttons path for them.
+ * On by default (igi.cfg onscreen_buttons=0 turns them off); the layout,
+ * drawing (bk_buttons style 1) and hit-testing are the "on-screen touch
+ * buttons + Skip" section below.
  *
  * TOUCH-CONTROL DESIGN (Ray, 2026-12-04; reference
  * workspace/user/media_library/image/image-18d6a48c.png -- IGI on a phone,
@@ -183,6 +195,12 @@ void platform_set_video_mode(int w, int h)
         const char *vs = getenv("IGI_VSYNC");
         SDL_GL_SetSwapInterval(vs && vs[0] == '0' ? 0 : 1);
         gl_ready = 1;
+        /* First video-mode set: the startup sequence (splash + intro video,
+         * both skippable) runs here, before the game shows its menu. It
+         * makes the context current, plays, then releases it, so the
+         * render thread can take it over. Runs once (android_startup_run
+         * is a no-op after the first call). */
+        android_startup_run();
     }
     platform_show_window(1);
 }
@@ -290,6 +308,236 @@ static void mouse_motion(int32_t mx, int32_t my)
     if (g_mouse.x >= mode_w) g_mouse.x = mode_w - 1;
     if (g_mouse.y >= mode_h) g_mouse.y = mode_h - 1;
     post_mouse_move();
+}
+
+/* ---- on-screen touch buttons + Skip ----------------------------------------
+ * Ray's 1:1 design (ANDROID_PLAN.md §9; reference image-18d6a48c.png).
+ * ONE overlay/button system for the gameplay controls and the Skip button:
+ * the platform builds the layout (drawable pixels) from one table of
+ * fractions, submits it once per presented frame with
+ * render_onscreen_buttons (drawn over the HUD by the renderer, bk_buttons
+ * style 1: thin white circle outlines + line icons, plain white text, no
+ * fill, no background, no glow), and hit-tests the same rects in the touch
+ * code. The startup sequence (splash + intro video) reuses this exact
+ * system for its Skip button (same button, same drawing, same rect).
+ *
+ * The buttons press the same pad controls the pad uses, so Options ->
+ * Controls bindings apply -- and they only work because the Android build
+ * adds the pad keys as extra bindings (runtime/src/igi_controls.c
+ * ensure_pad_bindings); without that the pad scheme is off on Android and
+ * the buttons would do nothing. */
+
+#define AND_UI_CUTSCENE 16u   /* igi_ui_state() while an in-engine cutscene plays */
+#define DIK_ESCAPE 0x01u      /* DirectInput code for Escape (pad_input.c) */
+
+enum AndroidButtonId {
+    AB_MENU, AB_MAP, AB_STICK, AB_STANCE, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP, AB_RELOAD, AB_USE, AB_WEAPON,
+    AB_SKIP,   /* cutscenes only (and the startup splash/video) */
+    AB_COUNT
+};
+enum AndroidButtonKind { ABK_PAD, ABK_MOUSE, ABK_KEY, ABK_STICK };
+typedef struct AndroidButtonDef {
+    uint8_t icon;       /* AND_ICON_* (render_backend.h), 0 = text only */
+    uint8_t pill;       /* text in a thin outline ("Skip"); 0 = bare text ("Map") */
+    const char *text;   /* "Map", "Skip", or NULL for icon buttons */
+    float cx, cy;       /* centre, fractions of drawable width / height */
+    float d;            /* diameter, fraction of drawable height (0 = text-sized) */
+    int kind;           /* ABK_PAD / ABK_MOUSE / ABK_KEY / ABK_STICK */
+    PadControl control; /* ABK_PAD: the pad control this button presses */
+    int mouse_button;   /* ABK_MOUSE: 1 = right button (aim) */
+    uint8_t dik;        /* ABK_KEY: the DirectInput code (Escape) */
+} AndroidButtonDef;
+/* Layout (landscape, fractions of the drawable). Fire is the large circle on
+ * the right; aim/sprint flank it; the cluster is the small bottom-right 2x2
+ * (jump, reload, use, next weapon); the joystick is the left circle with the
+ * stance icon above it; hamburger top-left, Map top-right. Skip shares
+ * Map's top-right spot but never shows at the same time. */
+static const AndroidButtonDef android_buttons[AB_COUNT] = {
+    { AND_ICON_HAMBURGER, 0, NULL,   0.030f, 0.045f, 0.055f, ABK_KEY,   0,              0, DIK_ESCAPE },   /* menu */
+    { AND_ICON_NONE,      0, "Map",  0.965f, 0.045f, 0.0f,   ABK_PAD,   PAD_DPAD_RIGHT, 0, 0 },          /* map */
+    { AND_ICON_STICK,     0, NULL,   0.085f, 0.68f,  0.13f,  ABK_STICK, 0,              0, 0 },          /* joystick */
+    { AND_ICON_STANCE,    0, NULL,   0.085f, 0.50f,  0.070f, ABK_PAD,   PAD_L,          0, 0 },          /* stance */
+    { AND_ICON_BULLET,    0, NULL,   0.900f, 0.60f,  0.17f,  ABK_PAD,   PAD_R,          0, 0 },          /* fire */
+    { AND_ICON_CROSSHAIR, 0, NULL,   0.815f, 0.42f,  0.10f,  ABK_MOUSE, 0,              1, 0 },          /* aim */
+    { AND_ICON_RUN,       0, NULL,   0.815f, 0.66f,  0.10f,  ABK_PAD,   PAD_DPAD_DOWN,  0, 0 },          /* sprint */
+    { AND_ICON_JUMP,      0, NULL,   0.905f, 0.86f,  0.075f, ABK_PAD,   PAD_CROSS,      0, 0 },          /* jump */
+    { AND_ICON_RELOAD,    0, NULL,   0.955f, 0.86f,  0.075f, ABK_PAD,   PAD_SQUARE,     0, 0 },          /* reload */
+    { AND_ICON_USE,       0, NULL,   0.905f, 0.94f,  0.075f, ABK_PAD,   PAD_CIRCLE,     0, 0 },          /* use */
+    { AND_ICON_WEAPON,    0, NULL,   0.955f, 0.94f,  0.075f, ABK_PAD,   PAD_TRIANGLE,   0, 0 },          /* weapon */
+    { AND_ICON_NONE,      1, "Skip", 0.965f, 0.045f, 0.0f,   ABK_KEY,   0,              0, DIK_ESCAPE },   /* skip */
+};
+
+typedef struct AndroidButtonRect {
+    float x, y, w, h;   /* drawable pixels (hit rect; also what bk_buttons draws) */
+    float cx, cy;       /* centre, drawable pixels */
+} AndroidButtonRect;
+static AndroidButtonRect android_rects[AB_COUNT];
+static uint8_t android_btn_held[AB_COUNT];
+static int android_stick_finger = -1;          /* finger id driving the joystick */
+static float android_stick_kx, android_stick_ky;   /* joystick knob offset from centre, px */
+
+/* Fill android_rects from the table for the current drawable. Cheap; called
+ * once per frame and once per input pump so the two always agree. */
+static void android_buttons_layout(void)
+{
+    int dw, dh;
+    platform_get_drawable_size(&dw, &dh);
+    if (dw <= 0 || dh <= 0) {
+        dw = 640;
+        dh = 480;
+    }
+    float px = (float)dh / 181.0f;   /* same glyph scale as bk_buttons */
+    for (int i = 0; i < AB_COUNT; i++) {
+        const AndroidButtonDef *d = &android_buttons[i];
+        float cx = d->cx * (float)dw, cy = d->cy * (float)dh;
+        float w, h;
+        if (d->d > 0.0f) {
+            w = h = d->d * (float)dh;
+        } else {
+            /* Text button: the rect is the text plus padding (the hit area;
+             * the text is centred in it, the pill outline follows the rect). */
+            float tw = ((float)strlen(d->text) * 4.0f - 1.0f) * px;
+            float pad = (d->pill ? 2.5f : 2.0f) * px;
+            w = tw + 2.0f * pad;
+            h = 5.0f * px + 2.0f * pad;
+        }
+        android_rects[i].x = cx - w * 0.5f;
+        android_rects[i].y = cy - h * 0.5f;
+        android_rects[i].w = w;
+        android_rects[i].h = h;
+        android_rects[i].cx = cx;
+        android_rects[i].cy = cy;
+    }
+}
+
+/* 1 when this button is in the currently visible set. The single source of
+ * truth, used by both the drawing and the hit-testing, so a button can never
+ * be drawn but untappable or tappable but invisible. Skip and Map share the
+ * top-right spot but never show together. */
+static int android_button_visible(int id)
+{
+    if (igi_ui_state() == AND_UI_CUTSCENE)
+        return id == AB_SKIP;
+    if (igi_computer_active())
+        return id == AB_MAP;
+    if (pad_in_gameplay())
+        return id != AB_SKIP;
+    return 0;
+}
+
+/* The visible button a drawable point is inside, or -1. */
+static int android_button_hit(float x, float y)
+{
+    for (int i = 0; i < AB_COUNT; i++) {
+        if (!android_button_visible(i))
+            continue;
+        const AndroidButtonRect *r = &android_rects[i];
+        if (x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h)
+            return i;
+    }
+    return -1;
+}
+
+/* Press or release a button (edge-triggered: only on change), driving its
+ * action. Stance presses Crouch (PAD_L), which the game cycles
+ * stand -> crouch -> prone. Sprint presses ToggleWalkRun (PAD_DPAD_DOWN);
+ * the game toggles walk/run on the press, so each tap flips it. Aim holds
+ * the right mouse button. Menu and Skip press Escape (the pause menu in
+ * gameplay, the cutscene skip in a cutscene). */
+static void android_button_set(int id, int down)
+{
+    if (id < 0 || id >= AB_COUNT || android_btn_held[id] == (uint8_t)down)
+        return;
+    android_btn_held[id] = (uint8_t)down;
+    const AndroidButtonDef *d = &android_buttons[id];
+    switch (d->kind) {
+    case ABK_PAD:
+        pad_control(d->control, down);
+        break;
+    case ABK_MOUSE:
+        pad_mouse_button(d->mouse_button, down);
+        break;
+    case ABK_KEY:
+        pad_key(d->dik, down);
+        break;
+    default:   /* ABK_STICK: no press action; the deflection drives movement */
+        break;
+    }
+}
+
+/* Let go of every button (mode change, or the game leaving gameplay). */
+static void android_buttons_release_all(void)
+{
+    for (int i = 0; i < AB_COUNT; i++)
+        android_button_set(i, 0);
+    android_stick_finger = -1;
+    android_stick_kx = android_stick_ky = 0.0f;
+}
+
+/* Fill one ButtonsCmd entry from the table + layout + held state. */
+static void android_button_to_cmd(int id, OnscreenButton *b)
+{
+    const AndroidButtonDef *d = &android_buttons[id];
+    const AndroidButtonRect *r = &android_rects[id];
+    memset(b, 0, sizeof(*b));
+    b->x = r->x;
+    b->y = r->y;
+    b->w = r->w;
+    b->h = r->h;
+    b->pressed = android_btn_held[id];
+    b->style = 1;
+    b->icon = d->icon;
+    b->pill = d->pill;
+    if (d->text)
+        strncpy(b->text, d->text, sizeof(b->text) - 1);
+    if (id == AB_STICK) {
+        b->kx = android_stick_kx;
+        b->ky = android_stick_ky;
+    }
+}
+
+/* The Skip button's rect, for the startup sequence (splash + intro video),
+ * which hit-tests the same button before the game loop runs. */
+void android_skip_button_rect(float *x, float *y, float *w, float *h)
+{
+    android_buttons_layout();
+    *x = android_rects[AB_SKIP].x;
+    *y = android_rects[AB_SKIP].y;
+    *w = android_rects[AB_SKIP].w;
+    *h = android_rects[AB_SKIP].h;
+}
+
+/* Fill a ButtonsCmd with just the Skip button (pressed = held), for the
+ * startup sequence's own drawing. The in-game cutscene Skip uses the same
+ * button through platform_android_draw_overlays below. */
+void android_skip_buttons_cmd(ButtonsCmd *c, int pressed)
+{
+    android_buttons_layout();
+    memset(c, 0, sizeof(*c));
+    android_button_to_cmd(AB_SKIP, &c->b[0]);
+    c->b[0].pressed = pressed ? 1 : 0;
+    c->n = 1;
+}
+
+/* Called once per presented frame (render_gl.c, next to the Vita's hook):
+ * submit this frame's buttons to the renderer. Skip only during a cutscene,
+ * Map only while the map computer is up (so it can be tapped to close it),
+ * the full set in gameplay, nothing in the menus. */
+void platform_android_draw_overlays(void)
+{
+    if (!onscreen_buttons_on)
+        return;
+    android_buttons_layout();
+    ButtonsCmd c;
+    memset(&c, 0, sizeof(c));
+    for (int i = 0; i < AB_COUNT && c.n < BUTTONS_MAX; i++) {
+        if (!android_button_visible(i))
+            continue;
+        android_button_to_cmd(i, &c.b[c.n]);
+        c.n++;
+    }
+    if (c.n > 0)
+        render_onscreen_buttons(&c);
 }
 
 /* ---- touchscreen -------------------------------------------------------- */
@@ -513,16 +761,48 @@ static void front_gameplay_touch(const TouchReport *t)
     if (stick_dead < 10)
         stick_dead = 10;
 
+    /* 0) On-screen buttons (when on): hit-test every finger first. A finger
+     * on a button presses it and is not an aim or stick finger. The joystick
+     * finger is remembered for the deflection step below. */
+    int on_button[MAX_FINGERS] = { 0 };
+    int joy_id = -1;
+    float joy_x = 0.0f, joy_y = 0.0f;
+    if (onscreen_buttons_on) {
+        android_buttons_layout();
+        uint8_t want[AB_COUNT] = { 0 };
+        for (int i = 0; i < t->n; i++) {
+            int hit = android_button_hit((float)t->r[i].x, (float)t->r[i].y);
+            if (hit < 0)
+                continue;
+            on_button[i] = 1;
+            if (hit == AB_STICK) {
+                joy_id = (int)t->r[i].id;
+                joy_x = (float)t->r[i].x;
+                joy_y = (float)t->r[i].y;
+            }
+            want[hit] = 1;
+        }
+        for (int i = 0; i < AB_COUNT; i++) {
+            if (i == AB_SKIP)
+                continue;   /* Skip never shows in gameplay */
+            android_button_set(i, want[i]);
+        }
+    }
+
     /* Find this frame's aim finger (prefer the previous one) and stick
      * finger. In SPLIT mode the left half is the virtual stick, the right
-     * half aims; in DRAG mode every finger aims. */
+     * half aims; in DRAG mode every finger aims. With the buttons on, the
+     * SPLIT left-half stick is off (the joystick is the stick) and every
+     * finger not on a button aims. */
     int new_aim_id = -1, new_aim_x = 0, new_aim_y = 0;
     int new_stick_id = -1, stick_x = 0, stick_y = 0;
     int have_stick = 0;
     for (int i = 0; i < t->n; i++) {
+        if (on_button[i])
+            continue;   /* on a button: not an aim or stick finger */
         int px = t->r[i].x, py = t->r[i].y;
         SDL_FingerID id = t->r[i].id;
-        int left = touch_mode == PAD_TOUCH_SPLIT && px < dw / 2;
+        int left = !onscreen_buttons_on && touch_mode == PAD_TOUCH_SPLIT && px < dw / 2;
         if (left) {
             if (new_stick_id < 0 || id == (SDL_FingerID)gp_stick_id) {
                 new_stick_id = (int)id;
@@ -582,6 +862,39 @@ static void front_gameplay_touch(const TouchReport *t)
         gp_stick_id = -1;
         vstick_want[0] = vstick_want[1] = vstick_want[2] = vstick_want[3] = 0;
     }
+
+    /* On-screen joystick (when on): the finger on it anchors at the
+     * joystick's centre and drives the movement stick by deflection,
+     * replacing the SPLIT left-half stick above (which is off when the
+     * buttons are on). The knob follows the finger, clamped inside the
+     * ring; directions flip at ~40% deflection, as the pad's 40/128. */
+    if (onscreen_buttons_on) {
+        if (joy_id >= 0) {
+            float cx = android_rects[AB_STICK].cx, cy = android_rects[AB_STICK].cy;
+            float r = android_rects[AB_STICK].w * 0.5f;
+            float dx = joy_x - cx, dy = joy_y - cy;
+            float len = sqrtf(dx * dx + dy * dy);
+            float cl = len > r * 0.70f ? r * 0.70f : len;   /* knob stays in the ring */
+            if (len > 0.001f) {
+                android_stick_kx = dx / len * cl;
+                android_stick_ky = dy / len * cl;
+            } else {
+                android_stick_kx = android_stick_ky = 0.0f;
+            }
+            int thr = (int)(r * 0.4f);
+            if (thr < stick_dead)
+                thr = stick_dead;
+            vstick_want[0] = dy < -thr;
+            vstick_want[1] = dy > thr;
+            vstick_want[2] = dx < -thr;
+            vstick_want[3] = dx > thr;
+            android_stick_finger = joy_id;
+        } else {
+            android_stick_finger = -1;
+            android_stick_kx = android_stick_ky = 0.0f;
+            vstick_want[0] = vstick_want[1] = vstick_want[2] = vstick_want[3] = 0;
+        }
+    }
 }
 
 static void front_touch(void)
@@ -593,22 +906,63 @@ static void front_touch(void)
         return;
     TouchReport t;
     touch_report_build(&t);
+    /* Mode: 0 = menus / map computer, 1 = gameplay, 2 = in-engine cutscene.
+     * The cutscene shows only the Skip button (Escape); the computer shows
+     * only Map (tap it to close the map); gameplay shows the full set. */
     int computer = igi_computer_active();
-    int gameplay = !computer && pad_in_gameplay();
+    int mode;
+    if (onscreen_buttons_on && igi_ui_state() == AND_UI_CUTSCENE)
+        mode = 2;
+    else if (!computer && pad_in_gameplay())
+        mode = 1;
+    else
+        mode = 0;
     /* On a change of mode, let go of anything the old mode held and forget
      * its touch, so nothing sticks and the new mode starts fresh. */
-    static int was_gameplay = -1;
-    if (gameplay != was_gameplay) {
-        if (was_gameplay == 1)
+    static int last_mode = -1;
+    if (mode != last_mode) {
+        if (last_mode == 1)
             front_gameplay_reset();
-        else if (was_gameplay == 0)
+        else if (last_mode == 0)
             front_menu_reset();
-        was_gameplay = gameplay;
+        android_buttons_release_all();
+        last_mode = mode;
     }
-    if (gameplay)
+    if (mode == 2) {
+        /* Cutscene: only Skip is live. A finger on it presses Escape (the
+         * PC skip key); anything else is ignored while the cutscene plays. */
+        android_buttons_layout();
+        int on_skip = 0;
+        for (int i = 0; i < t.n; i++) {
+            if (android_button_hit((float)t.r[i].x, (float)t.r[i].y) == AB_SKIP) {
+                on_skip = 1;
+                break;
+            }
+        }
+        android_button_set(AB_SKIP, on_skip);
+        return;
+    }
+    if (mode == 1) {
         front_gameplay_touch(&t);
-    else
-        front_menu_touch(&t, computer);
+        return;
+    }
+    /* Menus / map computer. While the computer is up, a finger on the Map
+     * button closes the map (MapComputer) instead of working the trackpad;
+     * the touch is swallowed while it is held. */
+    if (onscreen_buttons_on && computer) {
+        android_buttons_layout();
+        int on_map = 0;
+        for (int i = 0; i < t.n; i++) {
+            if (android_button_hit((float)t.r[i].x, (float)t.r[i].y) == AB_MAP) {
+                on_map = 1;
+                break;
+            }
+        }
+        android_button_set(AB_MAP, on_map);
+        if (on_map)
+            return;
+    }
+    front_menu_touch(&t, computer);
 }
 
 /* ---- game controller ---------------------------------------------------- */

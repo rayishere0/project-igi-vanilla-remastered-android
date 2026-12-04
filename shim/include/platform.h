@@ -43,6 +43,18 @@ void render_onscreen_buttons(const struct ButtonsCmd *buttons);
 /* Draws the Vita on-screen touch buttons for this frame (no-op unless enabled). */
 void platform_vita_draw_overlays(void);
 #endif
+#if defined(__ANDROID__)
+/* Draws the Android on-screen touch buttons + the Skip button for this frame
+ * (no-op unless enabled). Called once per presented frame, like the Vita's. */
+void platform_android_draw_overlays(void);
+/* The Skip button's rect (drawable pixels), for the startup sequence, which
+ * hit-tests the same button before the game loop runs. */
+void android_skip_button_rect(float *x, float *y, float *w, float *h);
+/* A ButtonsCmd holding just the Skip button (pressed = held), for the startup
+ * sequence's own drawing. The in-game cutscene Skip uses the same button
+ * through platform_android_draw_overlays. */
+void android_skip_buttons_cmd(struct ButtonsCmd *c, int pressed);
+#endif
 /* Block until at least one event is available, then pump. */
 void platform_wait(void);
 void platform_show_cursor(int show);

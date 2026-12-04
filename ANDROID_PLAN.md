@@ -252,7 +252,8 @@ line, `#` comments). The Android settings it owns (Phase 1):
 touch_mode=drag          # drag (a drag anywhere aims) or split (left half = virtual stick, right half = aim)
 stick_sensitivity=1.0    # touch / right-stick look multiplier (0.25 - 4.0)
 front_touch=1            # 0 turns the touchscreen off
-onscreen_buttons=0       # Phase 2 only; 0 in Phase 1 (no visible buttons)
+onscreen_buttons=1       # 0 turns the on-screen buttons off (default 1, on)
+aspect=keep              # keep (default) = 4:3 with black side bars; fill = stretch to the wide display
 native=1                 # 1 = hand-decompiled game functions on (default); 0 = recompiled code only; -FN = all but FN
 terrain_exact=0          # 1 = bit-exact terrain (double precision); 0 = fast (single precision)
 render_thread=1          # 0 turns the render thread off
@@ -429,12 +430,12 @@ Phase 2 (or later). Do not present any of them as done.
     UI textures, fonts).
   - Native-C HUD patches (`runtime/src/native_*.c`) for HUD behaviour
     (crosshair, objective display, FPS), drawn by the game itself.
-- **On-screen touch controls (Phase 2, in-UI).** This is the one with a
-  fixed design (Ray, 2026-12-04). It overrides any fancier idea. The
-  controls are drawn by the game's own HUD (in-UI), never an Android
-  overlay, and they must look **1:1 like the reference image**
+- **On-screen touch controls — DONE (2026-12-05).** The fixed design
+  (Ray, 2026-12-04) is implemented, 1:1 with the reference image
   (`workspace/user/media_library/image/image-18d6a48c.png` — IGI 1
-  running on a phone in a snowy mission). The exact spec:
+  running on a phone in a snowy mission). The controls are drawn by the
+  game's own HUD (in-UI), never an Android overlay, and they look
+  **1:1 like the reference image**. The exact spec:
   - **NOTHING fancy. Subtle white only. No extra padding, no heavy
     backgrounds, no glass, no glow. Plain and simple.**
   - **Top-left:** a small hamburger/menu icon (thin white outline).
@@ -443,7 +444,7 @@ Phase 2 (or later). Do not present any of them as done.
     circle) plus a small stance figure icon.
   - **Right side:** a large circular fire button with a bullet icon, a
     crosshair/aim button, a running-man (sprint) icon, and a small
-    bottom-right cluster (jump etc.).
+    bottom-right cluster (jump, reload, use, next weapon).
   - **All of them:** thin white outlines, semi-transparent, minimal,
     floating directly over the game view. No panels, no filled
     backgrounds, no padding around them.
@@ -451,17 +452,38 @@ Phase 2 (or later). Do not present any of them as done.
     rects with a one-letter label, drawn by `bk_buttons`) — the Android
     controls use this reference style instead. Do not invent a different
     control style.
-  - Implementation note: the renderer already has the `bk_buttons` /
-    `ButtonsCmd` path (used by the Vita), but the Android buttons must
-    use the reference styling above, not the Vita's rect+letter style.
-    The hit-testing follows the same rectangles the drawing uses (the
-    Vita's `onscreen_hit` pattern), and the buttons press the same pad
-    controls the pad uses, so Options → Controls bindings apply. The
-    `onscreen_buttons=1` key in `igi.cfg` enables them (default 0).
-- **A native GLES shader backend** (replacing gl4es). Only if gl4es
-  proves unusable or too slow. A large rewrite; not Phase 1.
+  - Implementation: the renderer has the `bk_buttons` / `ButtonsCmd`
+    path (used by the Vita); the Android buttons reuse it with a new
+    style 1 (thin white circle outlines + line-drawn icons, plain white
+    text, no fill). The platform layer (`shim/src/platform_android.c`,
+    "on-screen touch buttons + Skip") builds the layout from one table
+    of drawable fractions, submits it once per presented frame, and
+    hit-tests the same rects. The buttons press the same pad controls
+    the pad uses, so Options → Controls bindings apply — and they only
+    work because the Android build adds the pad keys as extra bindings
+    (`runtime/src/igi_controls.c` `ensure_pad_bindings`); without that
+    the pad scheme is off on Android and the buttons would do nothing.
+    `onscreen_buttons=1` in `igi.cfg` is the default (on); `=0` turns
+    them off. When the buttons are on, the joystick replaces the SPLIT
+    left-half stick and any finger not on a button aims (drag-to-look).
+  - **Skip button — DONE (2026-12-05).** A small `Skip` button,
+    top-right, the same subtle-white style (thin outline pill, plain
+    white text), visible ONLY during an in-engine cutscene (never in
+    normal gameplay — top-right is the `Map` text then). Tapping it
+    presses Escape, which is the PC skip key for the in-engine
+    cutscenes (mission 1/2 ANYA fly-over briefing etc.). It shares the
+    top-right spot with `Map` but they never show at the same time.
+    The same button/system is reused on the startup splash and intro
+    video (section 13).
+- **Startup sequence (splash + intro video) — DONE (2026-12-05).**
+  See section 13. The app shows Ray's AKASH RAY `</>` DEVELOPER logo
+  (fades in, holds, fades out), then plays the Project IGI intro video,
+  then the main menu. Both are skippable with the same Skip button.
 - **FFmpeg cutscenes on Android** (Indeo 5 AVI). Needs FFmpeg built for
-  Android. Cutscenes are skipped in Phase 1.
+  Android. The in-game AVI cutscenes are still skipped (the engine's
+  AVI path is not built for Android); the Skip button covers them. The
+  intro video at startup is a separate path (MediaCodec, section 13),
+  not the engine's AVI path.
 - **A settings screen for the Android options** (touch mode,
   sensitivity, display). The `igi.cfg` file is the Phase 1 interface;
   the in-game screen is Phase 2 (the Vita menu pattern).
@@ -519,8 +541,10 @@ each — a pass is only a pass if it is seen on the device.
    controller's right stick looks and left stick moves; a Bluetooth
    keyboard's WASD/arrows move and the mouse (if connected) looks.
 6. **Fire / actions:** the controller's fire button fires; the keyboard's
-   fire key fires. (Touch fire is Phase 2 — there is no on-screen fire
-   button in Phase 1.)
+   fire key fires. The on-screen fire button fires, the joystick moves,
+   aim/sprint/jump/stance/reload/use/weapon and the hamburger and Map all
+   work (section 9), and the Skip button appears only during a cutscene
+   and skips it. A drag anywhere not on a button still aims.
 7. **Background / resume:** press Home (or lock the phone), then return
    to the game. It must resume where it was, with sound back, not a
    black screen or a restart.
@@ -549,3 +573,78 @@ SDL.
 | IGI_PORT_VERSION | 0.5.0 |
 | Package | `com.igi.recomp` |
 | Retail IGI.exe | 1,384,448 bytes, SHA-1 `e4daed6ab0feb7ca5614a0d61fa8aa6c14bd8164` |
+
+## 13. Startup sequence (splash + intro video) — DONE 2026-12-05
+
+Order: app launches → splash → intro video → main menu / game.
+
+- **Splash.** Ray's `AKASH RAY </> DEVELOPER` circular logo
+  (`platform/android/app/src/main/assets/splash.png`, 1254×1254, 2.4 MB),
+  centred on a black background, preserving its aspect (square), with a
+  margin. It fades in (0.8 s), holds (1.2 s), then fades out (0.8 s).
+  ~2.8 s total if not skipped. The PNG is decoded at runtime with
+  Android's BitmapFactory (JNI) — the tree has no PNG decoder of its
+  own — then uploaded as a GL texture and drawn as a quad through
+  gl4es.
+- **Intro video.** The Project IGI intro cutscene
+  (`platform/android/app/src/main/assets/intro.mp4`, H.264 1440×1080
+  29 fps + AAC stereo 44.1 kHz, 121 s, **88.7 MB** — see the APK-size
+  note below). It plays full-screen, pillarboxed (the video is 4:3,
+  like the game — the same framing as Fix 1), on black, before the
+  main menu.
+- **Skip on both.** The SAME Skip button as the in-game cutscene Skip
+  (section 9): top-right, small, subtle white, thin outline pill, plain
+  white text — the same button table, the same rect, the same drawing
+  (`bk_buttons` style 1) and the same hit-test. Tapping Skip on the
+  splash goes straight to the video; tapping Skip on the video goes
+  straight to the game. The only difference is that during startup the
+  render queue is not running yet, so the button is submitted by
+  calling `bk_buttons` directly (after `bk_params`) instead of through
+  `render_onscreen_buttons`.
+
+**How the video plays.** The engine's AVI/FFmpeg path is NOT built for
+Android (cutscenes are skipped in Phase 1), so the video is decoded
+with the Android NDK's MediaCodec (`AMediaExtractor` +
+`AMediaCodec`, the native route) into RGBA pixels and drawn as a
+regular GL texture through gl4es (the same fixed-function path as the
+splash). That keeps everything in the game's own GL context, so the
+GL-drawn Skip button overlays the video. A MediaPlayer +
+SurfaceTexture would give an external OES texture that gl4es's
+fixed-function pipeline cannot sample, and a separate VideoView would
+put the video on top of the GL surface, hiding the GL Skip button.
+Audio is decoded by the same MediaCodec and played through SDL audio
+(`SDL_QueueAudio`). Video frames are paced by their presentation
+timestamps (real speed, near the audio); the YUV→RGBA conversion is
+software (BT.601). The decoder is assumed to output NV12 (semi-planar)
+— what the hardware decoders in these phones report, including when
+they report the "flexible" colour format. Linked: `mediandk`
+(`CMakeLists.txt`, Android branch).
+
+**Where it runs.** `shim/src/android_startup.c` (+
+`shim/include/android_startup.h`), called once from
+`platform_set_video_mode` the first time the GL context is created,
+before the game shows its menu. It makes the context current on the
+game/main thread (`platform_gl_init`), plays, then releases it
+(`platform_gl_release`) so the render thread can take it. If the
+splash cannot be decoded or the video cannot be opened, that phase is
+skipped (logged) and the game starts anyway — a missing video never
+blocks the game. The video needs the MP4 stored uncompressed in the
+APK (aapt2 does not compress `.mp4` by default); if the build ever
+compresses it, the extractor gets no file descriptor and the video is
+skipped — add `noCompress 'mp4'` to the app's `build.gradle` in that
+case.
+
+**APK-size note.** The intro video is 88.7 MB, so the APK grows by
+about that much (plus the 2.4 MB logo). That is the cost of bundling
+the video as an app asset, which is what Ray asked for. It is under
+GitHub's 100 MB per-file limit, but it is a large file to push.
+If the size becomes a problem, the alternative is to ship the video
+as game data (next to `pc/`, like the `.AFP` files) instead of as an
+APK asset — that is a packaging decision for Ray, not a code change
+(the decoder takes a file descriptor, so a file path works too).
+
+**Test.** Launch the app: the logo fades in/out, then the intro plays
+with sound, then the main menu. Tap Skip on the splash → the video
+starts at once. Tap Skip on the video → the main menu at once. Kill
+the app mid-video and relaunch — it must start cleanly (the sequence
+runs once per launch).

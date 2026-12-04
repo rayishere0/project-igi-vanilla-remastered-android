@@ -113,12 +113,36 @@ typedef struct OverlayCmd {
 
 /* On-screen touch buttons (Vita onscreen_buttons=1): semi-transparent rounded
  * rects with a one-letter label, given in drawable (fb) pixels with y down.
- * Drawn over the HUD in gameplay; the touch code hit-tests the same rectangles. */
-#define BUTTONS_MAX 8
+ * Drawn over the HUD in gameplay; the touch code hit-tests the same rectangles.
+ *
+ * Android (style 1) uses the same command but a different look (Ray's 1:1
+ * reference): thin white circle outlines with a line-drawn icon, or plain
+ * white text ("Map", "Skip") with no fill and no background -- never the
+ * Vita's rect+letter look. style 0 is the Vita look and is unchanged. */
+#define BUTTONS_MAX 12
+/* Android button icons (style 1 only), drawn as thin white line shapes. */
+enum {
+    AND_ICON_NONE,       /* no icon (text only, or the joystick knob) */
+    AND_ICON_BULLET,     /* fire: a filled dot */
+    AND_ICON_CROSSHAIR,  /* aim: centre dot + four ticks */
+    AND_ICON_RUN,        /* sprint: a running figure */
+    AND_ICON_JUMP,       /* jump: an up arrow */
+    AND_ICON_HAMBURGER,  /* menu: three lines */
+    AND_ICON_STANCE,     /* stance: a standing figure */
+    AND_ICON_RELOAD,     /* reload: a circular arrow */
+    AND_ICON_USE,        /* use/activate: a pointer arrow */
+    AND_ICON_WEAPON,     /* next weapon: two opposing arrows */
+    AND_ICON_STICK       /* joystick: the base ring + a knob at (kx, ky) */
+};
 typedef struct OnscreenButton {
     float x, y, w, h;   /* drawable pixels */
-    char label;         /* 'A'..'Z' / '0'..'9', 0 = none */
+    char label;         /* 'A'..'Z' / '0'..'9', 0 = none (Vita style only) */
     uint8_t pressed;    /* highlight while held */
+    uint8_t style;      /* 0 = Vita rect+letter, 1 = Android circle/icon/text */
+    uint8_t icon;       /* Android icon (AND_ICON_*), 0 = none */
+    uint8_t pill;       /* Android: draw a thin outline around the text rect ("Skip") */
+    char text[8];       /* Android text label ("Map", "Skip"), "" = none */
+    float kx, ky;       /* Android joystick knob offset from the button centre, px */
 } OnscreenButton;
 typedef struct ButtonsCmd {
     int n;

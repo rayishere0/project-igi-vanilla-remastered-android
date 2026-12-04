@@ -113,9 +113,20 @@ int android_settings_front_touch(void)
 int android_settings_onscreen_buttons(void)
 {
     /* Phase 2: the visible buttons are drawn by the game's own HUD, in-UI.
-     * Off by default; the renderer already has the bk_buttons path for them. */
+     * On by default on Android (the touch controls are the point of the
+     * port); onscreen_buttons=0 in igi.cfg turns them off. The renderer
+     * already has the bk_buttons path for them. */
     const char *v = android_cfg_get("onscreen_buttons");
-    return v && v[0] == '1';
+    return !v || v[0] != '0';
+}
+
+int android_settings_aspect_keep(void)
+{
+    /* The game is 4:3; keep (pillarbox) is the default so circles stay
+     * circles on a wide phone display. Only an explicit aspect=fill in
+     * igi.cfg stretches the image to fill the display. */
+    const char *v = android_cfg_get("aspect");
+    return !v || strcmp(v, "fill") != 0;
 }
 
 #endif

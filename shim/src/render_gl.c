@@ -7,6 +7,9 @@
 #include "igi_fixes.h"
 #include "render.h"
 #include "vita_settings.h"
+#if defined(__ANDROID__)
+#include "android_settings.h"   /* aspect=keep|fill from <storage>/igi.cfg */
+#endif
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -198,7 +201,8 @@ static int fb_w = 640, fb_h = 480;       /* drawable size in pixels */
 static int vp_x, vp_y, vp_w = 640, vp_h = 480;   /* game image inside the drawable (aspect kept) */
 
 /* Output framing: 1 = stretch to fill the display, 0 = keep 4:3 with black bars.
- * IGI_ASPECT=fill|keep on desktop, "aspect=fill|keep" in ux0:data/igi/igi.cfg on the Vita. */
+ * IGI_ASPECT=fill|keep on desktop, "aspect=fill|keep" in ux0:data/igi/igi.cfg on
+ * the Vita, "aspect=fill|keep" in <storage>/igi.cfg on Android (default keep). */
 static int aspect_fill = -1;
 
 /* Culling override for diagnosis: 0 normal, 1 off, 2 flipped (cull=off|flip). */
@@ -246,8 +250,15 @@ static void load_aspect_setting(void)
      * igi.cfg: keep = 4:3 with bars, fill = stretch to the display. IGI_ASPECT
      * on the desktop still overrides it for quick tests. The diagnostic-only
      * zremap/cull keys are read here from the file directly (they are not part
-     * of the options screen). */
+     * of the options screen). On Android the Vita store defaults to fill and
+     * reads a different igi.cfg path (<external>/pc/igi.cfg), so Android owns
+     * the key itself and defaults to keep -- the game is 4:3 and stretching
+     * it to a wide phone display distorts it. */
+#if defined(__ANDROID__)
+    aspect_fill = !android_settings_aspect_keep();
+#else
     aspect_fill = !vita_settings_aspect_keep();
+#endif
     const char *v = getenv("IGI_ASPECT");
     const char *cv = getenv("IGI_CULL");
 #if defined(__vita__)
@@ -557,6 +568,8 @@ void render_present(void)
     }
 #if defined(__vita__)
     platform_vita_draw_overlays();   /* on-screen touch buttons, if enabled */
+#elif defined(__ANDROID__)
+    platform_android_draw_overlays();   /* on-screen touch buttons + Skip, if enabled */
 #endif
     perf_frame_begin_swap();
     perf_swap();
