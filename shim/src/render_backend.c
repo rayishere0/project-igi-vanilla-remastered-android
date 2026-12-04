@@ -513,6 +513,7 @@ void bk_bars(const void *unused)
 void bk_init(const void *unused)
 {
     (void)unused;
+    bk_invalidate_state();
     c_viewport(0, 0, B.fb_w, B.fb_h);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1198,6 +1199,27 @@ static void ptr_cache_reset(void)
         ptr_cache[i].size = -1;
 }
 
+/* Forget every cached piece of GL state. Any code that issues raw GL calls
+ * outside this file (the Android startup splash/video) bypasses these caches
+ * and leaves them stale: a later backend draw then skips re-applying state
+ * it believes is already set, while the real GL state is different. That
+ * made the startup Skip button draw with GL_TEXTURE_2D still enabled (so its
+ * quads sampled the video texture and came out black) and left the game's
+ * first frames with wrong state (black menu). This only resets the caches;
+ * the next draw re-applies the real GL state through the normal wrappers. */
+void bk_invalidate_state(void)
+{
+    for (int i = 0; i < CACHE_SLOTS; i++)
+        cache[i].valid = 0;
+    cur_unit = cur_client_unit = GL_TEXTURE0;
+    memset(enable_slots, 0, sizeof(enable_slots));
+    memset(client_slots, 0, sizeof(client_slots));
+    mcache.vp_valid = mcache.dr_valid = mcache.proj_valid = mcache.mv_valid = mcache.mode_valid = 0;
+    color_cache_valid = 0;
+    in_stage_env = 0;
+    ptr_cache_reset();
+}
+
 static int ptr_changed(int slot, GLuint vbo, const void *p, int size, int stride)
 {
     if (ptr_cache[slot].p == p && ptr_cache[slot].vbo == vbo && ptr_cache[slot].size == size &&
@@ -1354,6 +1376,8 @@ static const uint16_t *glyph(char ch)
         return digits[ch - '0'];
     if (ch >= 'A' && ch <= 'Z')
         return letters[ch - 'A'];
+    if (ch >= 'a' && ch <= 'z')
+        return letters[ch - 'a'];
     if (ch == '.')
         return dot;
     return NULL;
