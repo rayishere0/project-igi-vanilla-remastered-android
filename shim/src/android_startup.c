@@ -99,8 +99,13 @@ static void startup_draw_texture(GLuint tex, float x, float y, float w, float h,
     glColor4f(1.0f, 1.0f, 1.0f, alpha);
     glEnableClientState(GL_VERTEX_ARRAY);
     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-    GLfloat v[8] = { x, y, x + w, y, x + w, y + h, x, y + h };
-    GLfloat uv[8] = { 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+    /* Triangle-strip order must be TL, BL, TR, BR. The old TL, TR, BR, BL
+     * order makes triangles {TL,TR,BR} and {TR,BR,BL}, which leave the left
+     * triangle (TL, BL, centre) uncovered -- the black triangle on the left
+     * of the video frame. (The splash uses this too, but its background is
+     * black, so the missing triangle was invisible there.) */
+    GLfloat v[8] = { x, y, x, y + h, x + w, y, x + w, y + h };
+    GLfloat uv[8] = { 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f };
     glVertexPointer(2, GL_FLOAT, 0, v);
     glTexCoordPointer(2, GL_FLOAT, 0, uv);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -131,6 +136,7 @@ static GLuint startup_upload_texture(const uint8_t *rgba, int w, int h)
  * cutscene Skip). bk_buttons needs the frame params set first. */
 static void startup_draw_skip(int pressed)
 {
+    bk_invalidate_state();
     FrameParams fp;
     memset(&fp, 0, sizeof(fp));
     fp.rt_w = fp.fb_w = startup_dw;
@@ -856,6 +862,7 @@ void android_startup_run(void)
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     platform_swap();
+    bk_invalidate_state();   /* the startup's raw GL calls bypassed the backend caches */
     platform_gl_release();   /* hand the context to the render thread */
 }
 

@@ -151,6 +151,7 @@ typedef struct ButtonsCmd {
 
 void bk_params(const void *frame_params);
 void bk_init(const void *unused);       /* viewport and clear after a mode set */
+void bk_invalidate_state(void);  /* forget all cached GL state (after raw GL calls elsewhere) */
 void bk_bars(const void *unused);       /* black bars around the game image */
 void bk_clear(const void *clear_cmd);
 void bk_quad(const void *quad_cmd);
