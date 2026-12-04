@@ -47,6 +47,7 @@ typedef struct SoundBuffer {
 } SoundBuffer;
 
 static SDL_AudioDeviceID dev;
+static SDL_AudioSpec audio_have;   /* obtained spec of the open device */
 static SoundBuffer *buffers[MAX_BUFFERS];
 static uint32_t ds_vtbl, buf_vtbl, buf3d_vtbl, listener_vtbl;
 static uint32_t ds_obj, listener_obj;
@@ -206,6 +207,28 @@ static void mix(void *userdata, Uint8 *stream, int len)
         }
         b->pos = (double)pos * (1.0 / 4294967296.0);
     }
+    /* Intro-video audio (dsound_intro_feed): add whatever the video fed,
+     * up to this callback's frame count. Underrun (less buffered than
+     * frames) just leaves the rest silent -- the decoder is behind. */
+    {
+        int avail = SDL_AtomicGet(&intro_count);
+        int n = avail < frames ? avail : frames;
+        if (n > 0) {
+            int head = SDL_AtomicGet(&intro_head);
+            for (int f = 0; f < n; f++) {
+                int idx = head + f;
+                if (idx >= INTRO_FRAMES)
+                    idx -= INTRO_FRAMES;
+                out[f * 2] += intro_buf[idx * 2];
+                out[f * 2 + 1] += intro_buf[idx * 2 + 1];
+            }
+            head += n;
+            if (head >= INTRO_FRAMES)
+                head -= INTRO_FRAMES;
+            SDL_AtomicSet(&intro_head, head);
+            SDL_AtomicAdd(&intro_count, -n);
+        }
+    }
     for (int f = 0; f < frames * 2; f++) {
         if (out[f] > 1.0f)
             out[f] = 1.0f;
@@ -238,9 +261,67 @@ static int audio_open(void)
         rt_log("SDL_OpenAudioDevice: %s", SDL_GetError());
         return 0;
     }
+    audio_have = have;
     rt_log("audio device opened: %d Hz, %d channels", have.freq, have.channels);
     SDL_PauseAudioDevice(dev, 0);
     return 1;
+}
+
+/* The SDL audio device the game already opened (0 if none), and its
+ * obtained spec in *spec (when non-NULL). The device is opened once and
+ * never closed, so the id stays valid for the whole run. */
+SDL_AudioDeviceID dsound_audio_device(SDL_AudioSpec *spec)
+{
+    if (!dev)
+        return 0;
+    if (spec)
+        *spec = audio_have;
+    return dev;
+}
+
+/* Intro-video audio feed. The intro video shares the game's single SDL
+ * audio device: SDL allows only one open device on Android, and this one
+ * has a callback, so SDL_QueueAudio on it would fail ("Audio device has
+ * a callback, cannot queue"). The intro therefore hands its decoded PCM
+ * (float, stereo, OUT_RATE) here and the mixer adds it to the stream.
+ * Single producer (the video drain, game thread) / single consumer (the
+ * mixer, audio thread); the count is an SDL atomic, so no lock is taken
+ * on the audio thread. Frames are dropped when the feed runs ahead of
+ * the mixer (a stalled audio thread), never overwritten. */
+#define INTRO_FRAMES 22050   /* 0.5 s of stereo float */
+static float intro_buf[INTRO_FRAMES * 2];
+static SDL_atomic_t intro_head, intro_tail;   /* frame indices, modulo INTRO_FRAMES */
+static SDL_atomic_t intro_count;              /* frames currently buffered */
+
+void dsound_intro_feed(const float *pcm, int frames)
+{
+    if (!dev || !pcm || frames <= 0)
+        return;
+    int used = SDL_AtomicGet(&intro_count);
+    if (used >= INTRO_FRAMES)
+        return;   /* full: drop the new frames */
+    int n = frames;
+    if (n > INTRO_FRAMES - used)
+        n = INTRO_FRAMES - used;
+    int tail = SDL_AtomicGet(&intro_tail);
+    for (int i = 0; i < n; i++) {
+        int idx = tail + i;
+        if (idx >= INTRO_FRAMES)
+            idx -= INTRO_FRAMES;
+        intro_buf[idx * 2] = pcm[i * 2];
+        intro_buf[idx * 2 + 1] = pcm[i * 2 + 1];
+    }
+    tail += n;
+    if (tail >= INTRO_FRAMES)
+        tail -= INTRO_FRAMES;
+    SDL_AtomicSet(&intro_tail, tail);
+    SDL_AtomicAdd(&intro_count, n);
+}
+
+void dsound_intro_flush(void)
+{
+    SDL_AtomicSet(&intro_count, 0);
+    SDL_AtomicSet(&intro_head, SDL_AtomicGet(&intro_tail));
 }
 
 /* Stop (pause == 1) or resume (0) the SDL audio callback. Used by the Vita

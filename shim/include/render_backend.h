@@ -123,16 +123,16 @@ typedef struct OverlayCmd {
 /* Android button icons (style 1 only), drawn as thin white line shapes. */
 enum {
     AND_ICON_NONE,       /* no icon (text only, or the joystick knob) */
-    AND_ICON_BULLET,     /* fire: a filled dot */
+    AND_ICON_BULLET,     /* fire: a diagonal rifle bullet */
     AND_ICON_CROSSHAIR,  /* aim: centre dot + four ticks */
-    AND_ICON_RUN,        /* sprint: a running figure */
-    AND_ICON_JUMP,       /* jump: an up arrow */
+    AND_ICON_RUN,        /* sprint: a crouching rifleman */
+    AND_ICON_JUMP,       /* jump: a leaping figure */
     AND_ICON_HAMBURGER,  /* menu: three lines */
     AND_ICON_STANCE,     /* stance: a standing figure */
-    AND_ICON_RELOAD,     /* reload: a circular arrow */
-    AND_ICON_USE,        /* use/activate: a pointer arrow */
+    AND_ICON_RELOAD,     /* reload: three slanted bars + a small arrow */
+    AND_ICON_USE,        /* use/activate: a door with an arrow leaving right */
     AND_ICON_WEAPON,     /* next weapon: two opposing arrows */
-    AND_ICON_STICK       /* joystick: the base ring + a knob at (kx, ky) */
+    AND_ICON_STICK       /* joystick: a solid dot (the knob) at (kx, ky) */
 };
 typedef struct OnscreenButton {
     float x, y, w, h;   /* drawable pixels */
@@ -141,6 +141,7 @@ typedef struct OnscreenButton {
     uint8_t style;      /* 0 = Vita rect+letter, 1 = Android circle/icon/text */
     uint8_t icon;       /* Android icon (AND_ICON_*), 0 = none */
     uint8_t pill;       /* Android: draw a thin outline around the text rect ("Skip") */
+    uint8_t ring;       /* Android: draw the thin circle outline around the icon (0 = bare icon: hamburger, stance, joystick) */
     char text[8];       /* Android text label ("Map", "Skip"), "" = none */
     float kx, ky;       /* Android joystick knob offset from the button centre, px */
 } OnscreenButton;
@@ -168,5 +169,9 @@ void bk_take_timing(uint64_t *state_us, uint64_t *gl_us);
  * frame); the platform uses it to map touch/mouse positions to game pixels.
  * All zeros before the first frame. */
 void render_backend_viewport(int *x, int *y, int *w, int *h);
+/* The centred aspect-preserving rect 2D is drawn in, for a viewport
+ * (vx,vy,vw,vh) in GL window coordinates (y up). The platform inverts
+ * this mapping so a tap lands on the menu item it covers. */
+void render_backend_2d_rect(int vx, int vy, int vw, int vh, int *x, int *y, int *w, int *h);
 
 #endif
