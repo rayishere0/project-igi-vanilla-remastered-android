@@ -662,15 +662,53 @@ enum FrontMode { FRONT_LOOK, FRONT_MENU, FRONT_COMPUTER };
 
 static int tap_click;   /* > 0: a tap click is held, released after this many polls */
 static int menu_active, menu_clicking, menu_last_x, menu_last_y, menu_moved, menu_frames;
-static int menu_snapped;
 static float menu_acc_x, menu_acc_y;
+/* OpenIGI Pointer: the finger IS the pointer. A tap's click is deferred
+ * until the cursor has actually arrived on the tapped point (a one-shot
+ * snap undershoots -- the menu scales the motion it reads -- and the
+ * release click then lands on empty space). menu_click_pending is a tap
+ * waiting for the cursor; menu_click_x/y is its point in game coords. */
+static int menu_click_pending;
+static int menu_click_x, menu_click_y;
+static int menu_click_wait;
 
 static void front_menu_reset(void)
 {
     if (menu_clicking)
         pad_mouse_button(0, 0);
-    menu_active = menu_clicking = menu_moved = menu_frames = menu_snapped = 0;
+    menu_active = menu_clicking = menu_moved = menu_frames = 0;
     menu_acc_x = menu_acc_y = 0.0f;
+    menu_click_pending = menu_click_wait = 0;
+}
+
+/* One closed-loop step steering the menu cursor toward (gx, gy) in game
+ * coords. Like pad_input.c menu_seek: post about half the gap (the menu
+ * scales the motion it reads, so a single full delta undershoots), and
+ * re-read the game's own cursor each poll so the correction converges.
+ * Returns 1 when the cursor is on the goal (within a couple of pixels). */
+static int menu_seek_step(int32_t gx, int32_t gy)
+{
+    int32_t cx, cy;
+    if (!igi_menu_cursor(&cx, &cy)) {
+        cx = g_mouse.x;
+        cy = g_mouse.y;
+    }
+    cx += g_mouse.dx;   /* motion posted but not yet read by the game */
+    cy += g_mouse.dy;
+    int32_t ex = gx - cx, ey = gy - cy;
+    if ((ex < 0 ? -ex : ex) <= 2 && (ey < 0 ? -ey : ey) <= 2)
+        return 1;
+    int32_t dx = ex / 2, dy = ey / 2;
+    if (dx == 0)
+        dx = ex;   /* close the last pixel or two */
+    if (dy == 0)
+        dy = ey;
+    g_mouse.dx += dx;
+    g_mouse.dy += dy;
+    g_mouse.x = cx + dx;
+    g_mouse.y = cy + dy;
+    post_mouse_move();
+    return 0;
 }
 
 static void front_menu_touch(const TouchReport *t, int computer)
@@ -684,16 +722,28 @@ static void front_menu_touch(const TouchReport *t, int computer)
     if (!down) {
         if (menu_clicking)
             pad_mouse_button(0, 0);
-        /* A tap (a short, still touch) clicks on release: the cursor is
-         * already resting on the item, so the click lands there. No click
-         * while the controls screen waits for a key -- it would bind the
-         * mouse button, which the pad does not have in play. */
+        /* A tap (a short, still touch) clicks on release -- but only once
+         * the cursor has actually arrived on the tapped point. If it is
+         * still travelling (a quick tap), defer the click: keep steering
+         * to the tap point and fire it when the cursor arrives (handled
+         * in front_touch via menu_click_pending). No click while the
+         * controls screen waits for a key -- it would bind the mouse
+         * button, which the pad does not have in play. */
         if (menu_active && !menu_clicking && !tap_click && menu_moved <= tap_move &&
             menu_frames <= TAP_FRAMES && (computer ? igi_computer_active() : !pad_capturing_key())) {
-            pad_mouse_button(0, 1);
-            tap_click = TAP_CLICK_HOLD;
+            int32_t gx, gy;
+            to_game(menu_last_x, menu_last_y, &gx, &gy);
+            if (menu_seek_step(gx, gy)) {
+                pad_mouse_button(0, 1);
+                tap_click = TAP_CLICK_HOLD;
+            } else {
+                menu_click_pending = 1;
+                menu_click_x = gx;
+                menu_click_y = gy;
+                menu_click_wait = 0;
+            }
         }
-        menu_active = menu_clicking = menu_snapped = 0;
+        menu_active = menu_clicking = 0;
         return;
     }
     int x = t->r[0].x, y = t->r[0].y;
@@ -703,41 +753,26 @@ static void front_menu_touch(const TouchReport *t, int computer)
         menu_last_y = y;
         menu_moved = menu_frames = 0;
         menu_acc_x = menu_acc_y = 0.0f;
-        menu_snapped = 0;
+        menu_click_pending = 0;   /* a new touch supersedes a deferred tap */
     }
     if (!computer) {
         /* Menus keep their own cursor and move it only by relative
          * DirectInput mouse motion (see runtime/src/igi_fixes.c
-         * igi_menu_cursor). Snap to the touched point ONCE, on the
-         * touch-down frame, then follow real movement only; re-chasing the
-         * point every frame oscillates, because the game consumes the
-         * posted motion a poll or two later. */
+         * igi_menu_cursor). OpenIGI Pointer: the finger IS the pointer,
+         * so steer the cursor to the touched point EVERY poll (closed
+         * loop, menu_seek_step) instead of snapping once. The menu scales
+         * the motion it reads, so a single full delta undershoots and the
+         * release click then lands on empty space -- that is why taps did
+         * nothing after PR #4 disabled SDL touch-to-mouse. The half-gap
+         * correction converges in a few polls without oscillating. */
         menu_frames++;
         int dpx = x - menu_last_x, dpy = y - menu_last_y;
         menu_moved += (dpx < 0 ? -dpx : dpx) + (dpy < 0 ? -dpy : dpy);
-        if (!menu_snapped || menu_moved > tap_move) {
-            int32_t gx, gy, cx, cy;
-            to_game(x, y, &gx, &gy);
-            if (!igi_menu_cursor(&cx, &cy)) {
-                cx = g_mouse.x;
-                cy = g_mouse.y;
-            }
-            cx += g_mouse.dx;   /* motion posted but not yet read by the game */
-            cy += g_mouse.dy;
-            if (gx != cx || gy != cy) {
-                g_mouse.dx += gx - cx;
-                g_mouse.dy += gy - cy;
-                g_mouse.x = gx;
-                g_mouse.y = gy;
-                post_mouse_move();
-            }
-            menu_snapped = 1;
-            if (menu_moved > tap_move) {
-                menu_last_x = x;
-                menu_last_y = y;
-                menu_moved = 0;
-            }
-        }
+        int32_t gx, gy;
+        to_game(x, y, &gx, &gy);
+        menu_seek_step(gx, gy);
+        menu_last_x = x;
+        menu_last_y = y;
         return;
     }
     /* Map computer: relative motion from the finger's drag (trackpad). */
@@ -759,6 +794,10 @@ static void front_menu_touch(const TouchReport *t, int computer)
 static int gp_aim_id = -1, gp_aim_active, gp_aim_x, gp_aim_y;
 static int gp_stick_id = -1, gp_stick_ax, gp_stick_ay;
 static float gp_acc_x, gp_acc_y;
+/* OpenIGI 2-frame look smoothing: the previous frame's look delta, so the
+ * applied delta is the average of this frame and the last (removes the
+ * quantization jitter that made a drag stutter). Reset on re-anchor. */
+static float gp_prev_dx, gp_prev_dy;
 /* The virtual stick's desired per-direction state (up/down/left/right),
  * merged with the physical left stick in platform_pump. */
 static uint8_t vstick_want[4];
@@ -769,6 +808,7 @@ static void front_gameplay_reset(void)
     gp_aim_active = 0;
     gp_stick_id = -1;
     gp_acc_x = gp_acc_y = 0.0f;
+    gp_prev_dx = gp_prev_dy = 0.0f;
     vstick_want[0] = vstick_want[1] = vstick_want[2] = vstick_want[3] = 0;
 }
 
@@ -784,27 +824,82 @@ static void front_gameplay_touch(const TouchReport *t)
     if (stick_dead < 10)
         stick_dead = 10;
 
-    /* 0) On-screen buttons (when on): hit-test every finger first. A finger
-     * on a button presses it and is not an aim or stick finger. The joystick
-     * finger is remembered for the deflection step below. */
-    int on_button[MAX_FINGERS] = { 0 };
+    /* OpenIGI roles: a finger's role is decided ONCE, at finger-down, by
+     * where it lands, and never changes while it is down. A Look finger
+     * stays Look even if it drags over a button (so the drag neither
+     * stutters nor presses the button it crosses -- a Look drag must
+     * never fire); a Button finger stays Button; the stick / joystick
+     * finger stays the stick. The current aim, stick and joystick
+     * fingers are therefore recognised by id first and are NOT
+     * re-hit-tested against the buttons each frame. Only a finger that
+     * is none of those is hit-tested, to decide whether it is a Button
+     * finger or a new aim / stick finger. */
     int joy_id = -1;
     float joy_x = 0.0f, joy_y = 0.0f;
-    if (onscreen_buttons_on) {
+    int new_aim_id = -1, new_aim_x = 0, new_aim_y = 0;
+    int new_stick_id = -1, stick_x = 0, stick_y = 0;
+    int have_stick = 0;
+    if (onscreen_buttons_on)
         android_buttons_layout();
-        uint8_t want[AB_COUNT] = { 0 };
-        for (int i = 0; i < t->n; i++) {
-            int hit = android_button_hit((float)t->r[i].x, (float)t->r[i].y);
-            if (hit < 0)
-                continue;
-            on_button[i] = 1;
-            if (hit == AB_STICK) {
-                joy_id = (int)t->r[i].id;
-                joy_x = (float)t->r[i].x;
-                joy_y = (float)t->r[i].y;
-            }
-            want[hit] = 1;
+    uint8_t want[AB_COUNT] = { 0 };
+    for (int i = 0; i < t->n; i++) {
+        int px = t->r[i].x, py = t->r[i].y;
+        SDL_FingerID id = t->r[i].id;
+        if (gp_aim_active && id == (SDL_FingerID)gp_aim_id) {
+            new_aim_id = (int)id;
+            new_aim_x = px;
+            new_aim_y = py;
+            continue;
         }
+        if (gp_stick_id >= 0 && id == (SDL_FingerID)gp_stick_id) {
+            new_stick_id = (int)id;
+            stick_x = px;
+            stick_y = py;
+            have_stick = 1;
+            continue;
+        }
+        if (android_stick_finger >= 0 && id == (SDL_FingerID)android_stick_finger) {
+            joy_id = (int)id;
+            joy_x = (float)px;
+            joy_y = (float)py;
+            want[AB_STICK] = 1;   /* keep the stick showing pressed */
+            continue;
+        }
+        /* A new finger: on a button (when on) it is a Button finger;
+         * otherwise it is a candidate aim / stick finger. In SPLIT mode
+         * the left half is the virtual stick, the right half aims; in
+         * DRAG mode every finger aims. With the buttons on, the SPLIT
+         * left-half stick is off (the joystick is the stick) and every
+         * finger not on a button aims. */
+        if (onscreen_buttons_on) {
+            int hit = android_button_hit((float)px, (float)py);
+            if (hit >= 0) {
+                if (hit == AB_STICK) {
+                    joy_id = (int)id;
+                    joy_x = (float)px;
+                    joy_y = (float)py;
+                }
+                want[hit] = 1;
+                continue;
+            }
+        }
+        int left = !onscreen_buttons_on && touch_mode == PAD_TOUCH_SPLIT && px < dw / 2;
+        if (left) {
+            if (new_stick_id < 0) {
+                new_stick_id = (int)id;
+                stick_x = px;
+                stick_y = py;
+                have_stick = 1;
+            }
+        } else {
+            if (new_aim_id < 0) {
+                new_aim_id = (int)id;
+                new_aim_x = px;
+                new_aim_y = py;
+            }
+        }
+    }
+    if (onscreen_buttons_on) {
         for (int i = 0; i < AB_COUNT; i++) {
             if (i == AB_SKIP)
                 continue;   /* Skip never shows in gameplay */
@@ -812,53 +907,27 @@ static void front_gameplay_touch(const TouchReport *t)
         }
     }
 
-    /* Find this frame's aim finger (prefer the previous one) and stick
-     * finger. In SPLIT mode the left half is the virtual stick, the right
-     * half aims; in DRAG mode every finger aims. With the buttons on, the
-     * SPLIT left-half stick is off (the joystick is the stick) and every
-     * finger not on a button aims. */
-    int new_aim_id = -1, new_aim_x = 0, new_aim_y = 0;
-    int new_stick_id = -1, stick_x = 0, stick_y = 0;
-    int have_stick = 0;
-    for (int i = 0; i < t->n; i++) {
-        if (on_button[i])
-            continue;   /* on a button: not an aim or stick finger */
-        int px = t->r[i].x, py = t->r[i].y;
-        SDL_FingerID id = t->r[i].id;
-        int left = !onscreen_buttons_on && touch_mode == PAD_TOUCH_SPLIT && px < dw / 2;
-        if (left) {
-            if (new_stick_id < 0 || id == (SDL_FingerID)gp_stick_id) {
-                new_stick_id = (int)id;
-                stick_x = px;
-                stick_y = py;
-                have_stick = 1;
-            }
-        } else {
-            if (id == (SDL_FingerID)gp_aim_id) {
-                new_aim_id = (int)id;
-                new_aim_x = px;
-                new_aim_y = py;
-            } else if (new_aim_id < 0) {
-                new_aim_id = (int)id;
-                new_aim_x = px;
-                new_aim_y = py;
-            }
-        }
-    }
-
     /* Aim: relative motion of the aim finger, applied only when the SAME
      * finger drove the view last frame too; a finger newly promoted to aim
-     * just re-anchors, so a recycled touch id can never make the view jump. */
+     * just re-anchors, so a recycled touch id can never make the view jump.
+     * OpenIGI 2-frame smoothing: the applied delta is the average of this
+     * frame's and the previous frame's delta, so the drag tracks the
+     * finger 1:1 with no jump on finger-down and no stutter while dragging. */
     if (new_aim_id >= 0 && gp_aim_active && new_aim_id == gp_aim_id) {
         int dx = new_aim_x - gp_aim_x, dy = new_aim_y - gp_aim_y;
-        gp_acc_x += (float)dx * scale;
-        gp_acc_y += (float)dy * scale;
+        float fdx = (float)dx * scale, fdy = (float)dy * scale;
+        float sdx = (fdx + gp_prev_dx) * 0.5f, sdy = (fdy + gp_prev_dy) * 0.5f;
+        gp_prev_dx = fdx;
+        gp_prev_dy = fdy;
+        gp_acc_x += sdx;
+        gp_acc_y += sdy;
         int32_t mx = (int32_t)gp_acc_x, my = (int32_t)gp_acc_y;
         gp_acc_x -= (float)mx;
         gp_acc_y -= (float)my;
         mouse_motion(mx, my);
     } else {
         gp_acc_x = gp_acc_y = 0.0f;
+        gp_prev_dx = gp_prev_dy = 0.0f;
     }
     gp_aim_active = new_aim_id >= 0;
     gp_aim_id = new_aim_id;
@@ -984,6 +1053,20 @@ static void front_touch(void)
         android_button_set(AB_MAP, on_map);
         if (on_map)
             return;
+    }
+    /* A deferred tap click (the finger lifted before the cursor arrived
+     * on the tapped point): keep steering to the tap point and fire the
+     * click once the cursor is on it; give up after a short wait so a
+     * stale tap never clicks later. Only while no finger is down -- a
+     * new touch supersedes it (front_menu_touch clears it). */
+    if (menu_click_pending && t.n == 0 && !tap_click) {
+        if (menu_seek_step(menu_click_x, menu_click_y)) {
+            pad_mouse_button(0, 1);
+            tap_click = TAP_CLICK_HOLD;
+            menu_click_pending = 0;
+        } else if (++menu_click_wait > 30) {
+            menu_click_pending = 0;
+        }
     }
     front_menu_touch(&t, computer);
 }

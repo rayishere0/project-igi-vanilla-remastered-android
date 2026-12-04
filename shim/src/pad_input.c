@@ -175,15 +175,17 @@ static int list_control(const IgiControlsList *l, PadControl control, uint8_t *m
  * The mission select is the one screen whose main content (the mission list) is a
  * ScrollListBox that is not a focusable widget and does not answer the arrow keys,
  * so the D-pad cannot reach its rows. There the player moves the cursor onto a
- * mission with the right stick or the touch screen and R left-clicks under the
- * cursor to pick it (updating the preview), then presses OK with the D-pad and
- * Cross. R is a plain "click here" in the menus, useful on any screen. No screen
- * needs special handling: Yes/No dialogs are ordinary two-widget windows.
+ * mission with the right stick or the touch screen and Cross left-clicks under
+ * the cursor to pick it (updating the preview), then presses OK with the D-pad
+ * and Cross. R does NOT click in the menus: it is the Fire button, and sharing
+ * the confirm input made the game register fire and enter as the same key.
+ * No screen needs special handling: Yes/No dialogs are ordinary two-widget
+ * windows.
  *
  * Steering the cursor is only for the highlight: the menu scales the relative
  * motion it reads and reads it a frame after it moves, so the cursor is nudged
  * towards the widget over a few polls (menu_seek) rather than jumped, which also
- * keeps R's click landing where the cursor visibly is.
+ * keeps Cross's click landing where the cursor visibly is.
  *
  * The controls screen keeps its own path (list_control). */
 
@@ -331,8 +333,13 @@ static int menu_side_widget(const IgiMenuWidget *v, int n, int at, int right)
 
 static int menu_nav(PadControl control, uint8_t *mouse_sent)
 {
-    if (control == PAD_CROSS || control == PAD_R) {
-        if (control == PAD_CROSS && menu_cur_widget) {
+    /* Cross alone confirms/clicks in the menus. R (the Fire button) must
+     * NOT click here: it is Fire, and sharing the confirm input made the
+     * game register fire and enter as the same key. R falls through to
+     * menu_key (IGI_VK_R), which is inert in a menu. The mission list is
+     * still clickable with Cross, which clicks wherever the cursor rests. */
+    if (control == PAD_CROSS) {
+        if (menu_cur_widget) {
             /* The D-pad steered the cursor onto the walked-to widget, so press it
              * with a click: that works on every screen, popup dialogs (Sim/Não,
              * OK/Cancelar) included, whose buttons ignore the command field. Only if
