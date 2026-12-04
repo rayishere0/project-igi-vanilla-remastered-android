@@ -482,21 +482,45 @@ static int startup_video_open(AndroidVideo *vid)
     if (!vid->ex || AMediaExtractor_setDataSourceFd(vid->ex, fd, off, len) != AMEDIA_OK)
         goto fail;
     size_t n = AMediaExtractor_getTrackCount(vid->ex);
+    /* Log the scan: the 51 s logcat proved the intro audio device is
+     * never even opened, with no audio log line at all -- so the break
+     * is upstream of the device open, in the track / decoder setup.
+     * These lines name the exact step on the next run (track count,
+     * each track's mime, whether an audio track was found). */
+    rt_log("startup: intro.mp4 has %zu tracks", n);
     for (size_t i = 0; i < n; i++) {
         AMediaFormat *fmt = AMediaExtractor_getTrackFormat(vid->ex, i);
-        if (!fmt)
+        if (!fmt) {
+            rt_log("startup: intro track %zu: no format", i);
             continue;
+        }
         const char *mime = NULL;
         AMediaFormat_getString(fmt, AMEDIAFORMAT_KEY_MIME, &mime);
+        rt_log("startup: intro track %zu: mime %s", i, mime ? mime : "(none)");
         if (mime && strncmp(mime, "video/", 6) == 0 && vid->vtrack < 0)
             vid->vtrack = (int)i;
         else if (mime && strncmp(mime, "audio/", 6) == 0 && vid->atrack < 0)
             vid->atrack = (int)i;
+        else if (vid->atrack < 0) {
+            /* Fallback: do not assume the mime names the audio track.
+             * The extractor may return a non-standard mime, or no mime
+             * at all, for the audio track. An audio track carries a
+             * sample rate + channel count; a video track does not -- so
+             * that identifies it even when the mime does not. */
+            int32_t rate = 0, ch = 0;
+            if (AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_SAMPLE_RATE, &rate) && rate > 0 &&
+                AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &ch) && ch > 0)
+                vid->atrack = (int)i;
+        }
         int64_t dur = 0;
         if (AMediaFormat_getInt64(fmt, AMEDIAFORMAT_KEY_DURATION, &dur) && dur > vid->duration_us)
             vid->duration_us = dur;
         AMediaFormat_delete(fmt);
     }
+    if (vid->atrack >= 0)
+        rt_log("startup: intro audio track %d found", vid->atrack);
+    else
+        rt_log("startup: intro.mp4 has no audio track (video will play silent)");
     if (vid->vtrack < 0) {
         rt_log("startup: intro.mp4 has no video track");
         goto fail;
@@ -529,8 +553,21 @@ static int startup_video_open(AndroidVideo *vid)
         AMediaExtractor_selectTrack(vid->ex, (size_t)vid->atrack);
         AMediaFormat *afmt = AMediaExtractor_getTrackFormat(vid->ex, (size_t)vid->atrack);
         const char *amime = NULL;
-        if (afmt)
+        if (afmt) {
             AMediaFormat_getString(afmt, AMEDIAFORMAT_KEY_MIME, &amime);
+            /* Seed the audio spec from the track now, so the device open
+             * and the CVT use the real rate/channels even if the decoder's
+             * OUTPUT_FORMAT_CHANGED has not fired when the first buffer
+             * arrives (that event is the only other place that sets
+             * these). The decoder outputs the rate/channels it decodes.
+             * (PCM_ENCODING is not read here -- the track is encoded AAC,
+             * not PCM; the float flag comes from the output format.) */
+            int32_t rate = 0, ch = 0;
+            if (AMediaFormat_getInt32(afmt, AMEDIAFORMAT_KEY_SAMPLE_RATE, &rate) && rate > 0)
+                vid->audio_rate = rate;
+            if (AMediaFormat_getInt32(afmt, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &ch) && ch > 0)
+                vid->audio_channels = ch;
+        }
         if (amime) {
             vid->acodec = AMediaCodec_createDecoderByType(amime);
             if (vid->acodec && (AMediaCodec_configure(vid->acodec, afmt, NULL, NULL, 0) != AMEDIA_OK ||
@@ -543,6 +580,9 @@ static int startup_video_open(AndroidVideo *vid)
             AMediaFormat_delete(afmt);
         if (!vid->acodec)
             rt_log("startup: intro audio unavailable (video will play silent)");
+        else
+            rt_log("startup: intro audio decoder created (%s, %d Hz, %d ch)",
+                   amime ? amime : "(unknown mime)", vid->audio_rate, vid->audio_channels);
     }
     return 1;
 fail:
@@ -606,8 +646,18 @@ static void startup_video_close(AndroidVideo *vid)
  * frame, from the decoder's output format (authoritative). */
 static void startup_video_drain_audio(AndroidVideo *vid)
 {
-    if (!vid->acodec || vid->audio_eos)
+    if (!vid->acodec || vid->audio_eos) {
+        /* One-time: the drain ran with no audio decoder, so no device
+         * will ever open. The open-time logs above say why (no audio
+         * track / decoder failed); this confirms the drain itself is
+         * reached every loop iteration. */
+        static int logged = 0;
+        if (!logged && !vid->acodec) {
+            logged = 1;
+            rt_log("startup: intro audio drain: no audio decoder");
+        }
         return;
+    }
     for (int i = 0; i < 8; i++) {
         AMediaCodecBufferInfo info;
         ssize_t out = AMediaCodec_dequeueOutputBuffer(vid->acodec, &info, 0);

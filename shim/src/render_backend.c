@@ -576,8 +576,32 @@ static void d3d_depth_range(float minz, float maxz)
  * and to the right. */
 static void load_screen_ortho(int texel_snap)
 {
-    c_viewport(B.vp_x, B.vp_y, B.vp_w, B.vp_h);
-    double off = texel_snap && (B.vp_w != B.rt_w || B.vp_h != B.rt_h) ? 0.0 : 0.5;
+    /* 2D (menus, HUD) keeps the render target's aspect. In 16:9 the
+     * viewport is wider than the 4:3 target, so mapping the full target
+     * into the full viewport stretches 2D ~1.67x horizontally (circles
+     * fat, text wide). Draw 2D in a centred aspect-preserving rect
+     * instead (uniform scale, 4:3 proportions). The 3D world is
+     * unaffected -- it never goes through here (its perspective FOV fix
+     * in apply_transforms is untouched) -- and the touch buttons use
+     * their own full-framebuffer viewport in bk_buttons. When the
+     * viewport already matches the target aspect (4:3 pillarbox), the
+     * rect is the full viewport. */
+    int vw = B.vp_w, vh = B.vp_h;
+    int vx = B.vp_x, vy = B.vp_y;
+    if ((int64_t)B.rt_w * vh != (int64_t)B.rt_h * vw) {
+        /* Fit the target aspect inside the viewport, centred. */
+        if ((int64_t)vw * B.rt_h > (int64_t)vh * B.rt_w) {
+            /* Viewport wider than the target: height limits. */
+            vw = (int)((int64_t)vh * B.rt_w / B.rt_h);
+            vx = B.vp_x + (B.vp_w - vw) / 2;
+        } else {
+            /* Viewport taller than the target: width limits. */
+            vh = (int)((int64_t)vw * B.rt_h / B.rt_w);
+            vy = B.vp_y + (B.vp_h - vh) / 2;
+        }
+    }
+    c_viewport(vx, vy, vw, vh);
+    double off = texel_snap && (vw != B.rt_w || vh != B.rt_h) ? 0.0 : 0.5;
     float m[16];
     ortho_matrix(-off, B.rt_w - off, B.rt_h - off, -off, 0.0, -1.0, m);
     if (use_z_remap()) {
