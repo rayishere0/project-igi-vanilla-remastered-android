@@ -137,6 +137,20 @@ static float sample_at(const SoundBuffer *b, uint32_t frame, int ch)
     return (float)s / 32768.0f;
 }
 
+/* Intro-video audio feed. The intro video shares the game's single SDL
+ * audio device: SDL allows only one open device on Android, and this one
+ * has a callback, so SDL_QueueAudio on it would fail ("Audio device has
+ * a callback, cannot queue"). The intro therefore hands its decoded PCM
+ * (float, stereo, OUT_RATE) here and the mixer adds it to the stream.
+ * Single producer (the video drain, game thread) / single consumer (the
+ * mixer, audio thread); the count is an SDL atomic, so no lock is taken
+ * on the audio thread. Frames are dropped when the feed runs ahead of
+ * the mixer (a stalled audio thread), never overwritten. */
+#define INTRO_FRAMES 22050   /* 0.5 s of stereo float */
+static float intro_buf[INTRO_FRAMES * 2];
+static SDL_atomic_t intro_head, intro_tail;   /* frame indices, modulo INTRO_FRAMES */
+static SDL_atomic_t intro_count;              /* frames currently buffered */
+
 static void mix(void *userdata, Uint8 *stream, int len)
 {
     (void)userdata;
@@ -278,20 +292,6 @@ SDL_AudioDeviceID dsound_audio_device(SDL_AudioSpec *spec)
         *spec = audio_have;
     return dev;
 }
-
-/* Intro-video audio feed. The intro video shares the game's single SDL
- * audio device: SDL allows only one open device on Android, and this one
- * has a callback, so SDL_QueueAudio on it would fail ("Audio device has
- * a callback, cannot queue"). The intro therefore hands its decoded PCM
- * (float, stereo, OUT_RATE) here and the mixer adds it to the stream.
- * Single producer (the video drain, game thread) / single consumer (the
- * mixer, audio thread); the count is an SDL atomic, so no lock is taken
- * on the audio thread. Frames are dropped when the feed runs ahead of
- * the mixer (a stalled audio thread), never overwritten. */
-#define INTRO_FRAMES 22050   /* 0.5 s of stereo float */
-static float intro_buf[INTRO_FRAMES * 2];
-static SDL_atomic_t intro_head, intro_tail;   /* frame indices, modulo INTRO_FRAMES */
-static SDL_atomic_t intro_count;              /* frames currently buffered */
 
 void dsound_intro_feed(const float *pcm, int frames)
 {
