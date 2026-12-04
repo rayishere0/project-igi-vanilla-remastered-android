@@ -30,6 +30,7 @@
 #include "bench.h"
 #include "igi_fixes.h"
 #include "pad_input.h"
+#include <GL/gl.h>
 #include "render_backend.h"
 #include "runtime.h"
 

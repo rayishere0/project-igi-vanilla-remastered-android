@@ -1,0 +1,67 @@
+plugins {
+    id 'com.android.application'
+}
+
+def sdl2JavaDir = file("../../../deps/android/SDL2/android-project/app/src/main/java")
+if (!sdl2JavaDir.exists()) {
+    throw new GradleException("SDL2 Java directory does not exist at ${sdl2JavaDir.canonicalPath}. Run the section 8.1 fetch first.")
+}
+
+android {
+    namespace 'com.igi.recomp'
+    compileSdk = 35
+    ndkVersion '27.1.12297006'
+
+    defaultConfig {
+        applicationId 'com.igi.recomp'
+        minSdk 28
+        targetSdk 35
+        versionCode 1
+        versionName "0.5.0"
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-28'
+                if (project.hasProperty('igiExe')) {
+                    arguments "-DIGI_EXE=${project.property('igiExe')}"
+                }
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('../../../CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main {
+            java {
+                srcDirs = [
+                    'src/main/java',
+                    '../../../deps/android/SDL2/android-project/app/src/main/java'
+                ]
+            }
+        }
+    }
+}
+
+dependencies {
+}

@@ -1,13 +1,20 @@
 # Retail game data and anything derived from it never goes into the repo.
 /gamedata/
+/Project IGI/
 /build*/
+/lib/
 *.log
 __pycache__/
 .DS_Store
+.idea/
 /deps/
 # Android build outputs (Gradle + the APK); the Gradle project lives in
 # platform/android/ and its sources are tracked, its outputs are not.
 platform/android/build/
+platform/android/app/build/
 platform/android/.gradle/
+platform/android/.gradle-dist/
+platform/android/.cxx/
+platform/android/app/.cxx/
 platform/android/local.properties
 *.apk

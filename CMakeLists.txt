@@ -210,6 +210,7 @@ elseif(ANDROID)
     add_subdirectory("${IGI_GL4ES_DIR}" "${CMAKE_BINARY_DIR}/gl4es")
     # gl4es's GL/gl.h (the renderer's GL includes resolve to it).
     target_include_directories(${IGI_TARGET} PRIVATE "${IGI_GL4ES_DIR}/include")
+    target_compile_definitions(${IGI_TARGET} PRIVATE GL_GLEXT_PROTOTYPES)
     find_library(IGI_GLESV3_LIB GLESv3)
     find_library(IGI_EGL_LIB EGL)
     find_library(IGI_ANDROID_LIB android)
