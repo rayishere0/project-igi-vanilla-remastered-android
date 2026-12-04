@@ -139,5 +139,9 @@ void bk_overlay(const void *overlay_cmd);
 void bk_buttons(const void *buttons_cmd);
 /* Single-thread mode with timing on: state setup and draw-call microseconds since the last call. */
 void bk_take_timing(uint64_t *state_us, uint64_t *gl_us);
+/* The game image's placement inside the drawable (set by bk_params each
+ * frame); the platform uses it to map touch/mouse positions to game pixels.
+ * All zeros before the first frame. */
+void render_backend_viewport(int *x, int *y, int *w, int *h);
 
 #endif

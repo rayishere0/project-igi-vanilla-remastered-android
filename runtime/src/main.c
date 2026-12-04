@@ -8,6 +8,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if defined(__ANDROID__)
+#include <SDL.h>
+#include <SDL_main.h>   /* main() becomes SDL_main: SDLActivity calls it */
+#include <android/log.h>
+#include "android_settings.h"
+#endif
+
 char g_game_dir[1024];
 
 static Ctx g_ctx;
@@ -27,21 +34,21 @@ static double log_time(void)
 
 void rt_log(const char *fmt, ...)
 {
+    char msg[1024];
     va_list ap;
-    fprintf(stderr, "[%7.3f] ", log_time());
-    if (log_file)
-        fprintf(log_file, "[%7.3f] ", log_time());
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
+    fprintf(stderr, "[%7.3f] %s\n", log_time(), msg);
     if (log_file) {
-        va_start(ap, fmt);
-        vfprintf(log_file, fmt, ap);
-        fputc('\n', log_file);
+        fprintf(log_file, "[%7.3f] %s\n", log_time(), msg);
         fflush(log_file);
-        va_end(ap);
     }
+#if defined(__ANDROID__)
+    /* stderr is invisible on Android; the log goes to logcat too, so the
+     * device test can be read with `adb logcat -s igi`. */
+    __android_log_print(ANDROID_LOG_INFO, "igi", "%s", msg);
+#endif
 }
 
 void rt_fatal(Ctx *c, const char *fmt, ...)
@@ -292,6 +299,9 @@ static void native_setting(void)
             }
         fclose(f);
     }
+#elif defined(__ANDROID__)
+    /* igi.cfg in the app's storage (see android_settings.c). */
+    v = android_cfg_get("native");
 #endif
     if (v && v[0] == '-') {
         /* -FN (hex guest address): only that one runs the recompiled code (A/B timing). */
@@ -321,6 +331,9 @@ static void terrain_setting(void)
             }
         fclose(f);
     }
+#elif defined(__ANDROID__)
+    /* igi.cfg in the app's storage (see android_settings.c). */
+    v = android_cfg_get("terrain_exact");
 #endif
     if (v && *v)
         g_terrain_exact = v[0] != '0';
@@ -336,12 +349,38 @@ int main(int argc, char **argv)
     if (!dir)
         dir = "ux0:data/igi/pc";
     log_file = fopen("ux0:data/igi/igi.log", "w");
+#elif defined(__ANDROID__)
+    /* The app's external files dir (no permission needed). SDL must be up
+     * before the storage path is available, so initialise it minimally
+     * here; platform_init() (via win32_init) completes the init later.
+     * SDL_Init is idempotent per subsystem, so calling it twice is safe. */
+    static char android_dir[1100];
+    static char android_log[1100];
+    if (SDL_Init(SDL_INIT_VIDEO) != 0)
+        rt_fatal(NULL, "SDL_Init: %s", SDL_GetError());
+    const char *ext = android_storage_path();
+    if (!dir) {
+        if (!ext)
+            rt_fatal(NULL, "android: no external storage path");
+        snprintf(android_dir, sizeof(android_dir), "%s/pc", ext);
+        dir = android_dir;
+    }
+    /* The log goes next to the game data so it can be pulled off the phone. */
+    if (ext) {
+        snprintf(android_log, sizeof(android_log), "%s/igi.log", ext);
+        log_file = fopen(android_log, "w");
+    }
+    if (!log_file)
+        log_file = fopen("igi.log", "w");
 #else
     if (!dir)
         dir = ".";
     log_file = fopen("igi.log", "w");
 #endif
     snprintf(g_game_dir, sizeof(g_game_dir), "%s", dir);
+#if defined(__ANDROID__)
+    android_settings_init();   /* reads igi.cfg (native/terrain/touch keys) */
+#endif
     if (log_file)
         setvbuf(log_file, NULL, _IONBF, 0);
 

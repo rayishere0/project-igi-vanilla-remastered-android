@@ -1,5 +1,5 @@
 /* SDL2 implementation of the platform layer (desktop). */
-#if !defined(__vita__)
+#if !defined(__vita__) && !defined(__ANDROID__)
 #include "platform.h"
 #include "bench.h"
 #include "runtime.h"
@@ -19,136 +19,6 @@ static SDL_GLContext gl;
 static int mode_w = 640, mode_h = 480;
 static int window_shown;
 
-
-/* ---- key tables --------------------------------------------------------- */
-
-static uint8_t sdl_to_dik(SDL_Scancode s)
-{
-    if (s >= SDL_SCANCODE_A && s <= SDL_SCANCODE_Z) {
-        static const uint8_t letters[26] = {
-            0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
-            0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
-        };
-        return letters[s - SDL_SCANCODE_A];
-    }
-    if (s >= SDL_SCANCODE_1 && s <= SDL_SCANCODE_0)
-        return (uint8_t)(0x02 + (s - SDL_SCANCODE_1));
-    if (s >= SDL_SCANCODE_F1 && s <= SDL_SCANCODE_F10)
-        return (uint8_t)(0x3B + (s - SDL_SCANCODE_F1));
-    switch (s) {
-    case SDL_SCANCODE_ESCAPE: return 0x01;
-    case SDL_SCANCODE_MINUS: return 0x0C;
-    case SDL_SCANCODE_EQUALS: return 0x0D;
-    case SDL_SCANCODE_BACKSPACE: return 0x0E;
-    case SDL_SCANCODE_TAB: return 0x0F;
-    case SDL_SCANCODE_LEFTBRACKET: return 0x1A;
-    case SDL_SCANCODE_RIGHTBRACKET: return 0x1B;
-    case SDL_SCANCODE_RETURN: return 0x1C;
-    case SDL_SCANCODE_LCTRL: return 0x1D;
-    case SDL_SCANCODE_SEMICOLON: return 0x27;
-    case SDL_SCANCODE_APOSTROPHE: return 0x28;
-    case SDL_SCANCODE_GRAVE: return 0x29;
-    case SDL_SCANCODE_LSHIFT: return 0x2A;
-    case SDL_SCANCODE_BACKSLASH: return 0x2B;
-    case SDL_SCANCODE_COMMA: return 0x33;
-    case SDL_SCANCODE_PERIOD: return 0x34;
-    case SDL_SCANCODE_SLASH: return 0x35;
-    case SDL_SCANCODE_RSHIFT: return 0x36;
-    case SDL_SCANCODE_KP_MULTIPLY: return 0x37;
-    case SDL_SCANCODE_LALT: return 0x38;
-    case SDL_SCANCODE_SPACE: return 0x39;
-    case SDL_SCANCODE_CAPSLOCK: return 0x3A;
-    case SDL_SCANCODE_NUMLOCKCLEAR: return 0x45;
-    case SDL_SCANCODE_SCROLLLOCK: return 0x46;
-    case SDL_SCANCODE_KP_7: return 0x47;
-    case SDL_SCANCODE_KP_8: return 0x48;
-    case SDL_SCANCODE_KP_9: return 0x49;
-    case SDL_SCANCODE_KP_MINUS: return 0x4A;
-    case SDL_SCANCODE_KP_4: return 0x4B;
-    case SDL_SCANCODE_KP_5: return 0x4C;
-    case SDL_SCANCODE_KP_6: return 0x4D;
-    case SDL_SCANCODE_KP_PLUS: return 0x4E;
-    case SDL_SCANCODE_KP_1: return 0x4F;
-    case SDL_SCANCODE_KP_2: return 0x50;
-    case SDL_SCANCODE_KP_3: return 0x51;
-    case SDL_SCANCODE_KP_0: return 0x52;
-    case SDL_SCANCODE_KP_PERIOD: return 0x53;
-    case SDL_SCANCODE_F11: return 0x57;
-    case SDL_SCANCODE_F12: return 0x58;
-    case SDL_SCANCODE_KP_ENTER: return 0x9C;
-    case SDL_SCANCODE_RCTRL: return 0x9D;
-    case SDL_SCANCODE_KP_DIVIDE: return 0xB5;
-    case SDL_SCANCODE_RALT: return 0xB8;
-    case SDL_SCANCODE_PAUSE: return 0xC5;
-    case SDL_SCANCODE_HOME: return 0xC7;
-    case SDL_SCANCODE_UP: return 0xC8;
-    case SDL_SCANCODE_PAGEUP: return 0xC9;
-    case SDL_SCANCODE_LEFT: return 0xCB;
-    case SDL_SCANCODE_RIGHT: return 0xCD;
-    case SDL_SCANCODE_END: return 0xCF;
-    case SDL_SCANCODE_DOWN: return 0xD0;
-    case SDL_SCANCODE_PAGEDOWN: return 0xD1;
-    case SDL_SCANCODE_INSERT: return 0xD2;
-    case SDL_SCANCODE_DELETE: return 0xD3;
-    case SDL_SCANCODE_LGUI: return 0xDB;
-    case SDL_SCANCODE_RGUI: return 0xDC;
-    default: return 0;
-    }
-}
-
-static uint32_t sdl_to_vk(SDL_Scancode s)
-{
-    if (s >= SDL_SCANCODE_A && s <= SDL_SCANCODE_Z)
-        return 'A' + (uint32_t)(s - SDL_SCANCODE_A);
-    if (s >= SDL_SCANCODE_1 && s <= SDL_SCANCODE_9)
-        return '1' + (uint32_t)(s - SDL_SCANCODE_1);
-    if (s == SDL_SCANCODE_0)
-        return '0';
-    if (s >= SDL_SCANCODE_F1 && s <= SDL_SCANCODE_F12)
-        return 0x70u + (uint32_t)(s - SDL_SCANCODE_F1);
-    if (s >= SDL_SCANCODE_KP_1 && s <= SDL_SCANCODE_KP_9)
-        return 0x61u + (uint32_t)(s - SDL_SCANCODE_KP_1);
-    switch (s) {
-    case SDL_SCANCODE_KP_0: return 0x60;
-    case SDL_SCANCODE_BACKSPACE: return 0x08;
-    case SDL_SCANCODE_TAB: return 0x09;
-    case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: return 0x0D;
-    case SDL_SCANCODE_LSHIFT: case SDL_SCANCODE_RSHIFT: return 0x10;
-    case SDL_SCANCODE_LCTRL: case SDL_SCANCODE_RCTRL: return 0x11;
-    case SDL_SCANCODE_LALT: case SDL_SCANCODE_RALT: return 0x12;
-    case SDL_SCANCODE_PAUSE: return 0x13;
-    case SDL_SCANCODE_CAPSLOCK: return 0x14;
-    case SDL_SCANCODE_ESCAPE: return 0x1B;
-    case SDL_SCANCODE_SPACE: return 0x20;
-    case SDL_SCANCODE_PAGEUP: return 0x21;
-    case SDL_SCANCODE_PAGEDOWN: return 0x22;
-    case SDL_SCANCODE_END: return 0x23;
-    case SDL_SCANCODE_HOME: return 0x24;
-    case SDL_SCANCODE_LEFT: return 0x25;
-    case SDL_SCANCODE_UP: return 0x26;
-    case SDL_SCANCODE_RIGHT: return 0x27;
-    case SDL_SCANCODE_DOWN: return 0x28;
-    case SDL_SCANCODE_INSERT: return 0x2D;
-    case SDL_SCANCODE_DELETE: return 0x2E;
-    case SDL_SCANCODE_KP_MULTIPLY: return 0x6A;
-    case SDL_SCANCODE_KP_PLUS: return 0x6B;
-    case SDL_SCANCODE_KP_MINUS: return 0x6D;
-    case SDL_SCANCODE_KP_PERIOD: return 0x6E;
-    case SDL_SCANCODE_KP_DIVIDE: return 0x6F;
-    case SDL_SCANCODE_SEMICOLON: return 0xBA;
-    case SDL_SCANCODE_EQUALS: return 0xBB;
-    case SDL_SCANCODE_COMMA: return 0xBC;
-    case SDL_SCANCODE_MINUS: return 0xBD;
-    case SDL_SCANCODE_PERIOD: return 0xBE;
-    case SDL_SCANCODE_SLASH: return 0xBF;
-    case SDL_SCANCODE_GRAVE: return 0xC0;
-    case SDL_SCANCODE_LEFTBRACKET: return 0xDB;
-    case SDL_SCANCODE_BACKSLASH: return 0xDC;
-    case SDL_SCANCODE_RIGHTBRACKET: return 0xDD;
-    case SDL_SCANCODE_APOSTROPHE: return 0xDE;
-    default: return 0;
-    }
-}
 
 /* ---- window ------------------------------------------------------------- */
 
@@ -330,14 +200,14 @@ static void handle_event(const SDL_Event *e)
             break;
         }
         int down = e->type == SDL_KEYDOWN;
-        uint8_t dik = sdl_to_dik(e->key.keysym.scancode);
+        uint8_t dik = platform_sdl_to_dik(e->key.keysym.scancode);
         if (dik) {
             if (!e->key.repeat) {
                 g_key_state[dik] = down ? 0x80 : 0;
                 platform_push_key(dik, down);
             }
         }
-        uint32_t vk = sdl_to_vk(e->key.keysym.scancode);
+        uint32_t vk = platform_sdl_to_vk(e->key.keysym.scancode);
         if (vk) {
             uint32_t lparam = 1u | ((uint32_t)(dik & 0x7F) << 16) | (dik & 0x80 ? 1u << 24 : 0u);
             if (!down)

@@ -66,6 +66,17 @@ Optional settings go in `ux0:data/igi/igi.cfg` (one `key=value` per line, e.g.
 `overlay=1` for the performance overlay, `update_check=0` to skip the update
 check at start-up). Releases and the in-game updater: `docs/VITA_RELEASE.md`.
 
+### Android
+
+A native Android port (arm64-v8a) is in progress: SDL2 for the platform
+layer, gl4es for the fixed-function desktop GL the renderer needs, and
+the game controlled by a Bluetooth keyboard / game controller /
+touchscreen (drag to aim, tap to click). No game data is included; the
+user supplies their own copy, as on macOS and the Vita. See
+[`ANDROID_PLAN.md`](ANDROID_PLAN.md) for the architecture, the exact
+build steps, and what is (and is not) done. Not compile-checked yet --
+the device test is the real check.
+
 ## Brazilian Portuguese
 
 The translation lives in `translations/pt-br/` as plain text, one entry per

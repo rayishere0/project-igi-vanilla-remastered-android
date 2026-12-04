@@ -11,6 +11,10 @@
 #include "platform.h"
 #include "runtime.h"
 
+#if defined(__ANDROID__)
+#include "android_settings.h"
+#endif
+
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +30,10 @@
 #include <vitaGL.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+#elif defined(__ANDROID__)
+#include <GL/gl.h>   /* gl4es: desktop GL on top of OpenGL ES */
+#include <pthread.h>
+#include <semaphore.h>
 #else
 #include <GL/gl.h>
 #include <pthread.h>
@@ -368,6 +376,11 @@ static int want_thread(void)
                 on = buf[14] != '0';
         fclose(f);
     }
+#elif defined(__ANDROID__)
+    /* igi.cfg in the app's storage (see android_settings.c). */
+    const char *v = android_cfg_get("render_thread");
+    if (v)
+        on = v[0] != '0';
 #endif
     return on;
 }

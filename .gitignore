@@ -5,3 +5,9 @@
 __pycache__/
 .DS_Store
 /deps/
+# Android build outputs (Gradle + the APK); the Gradle project lives in
+# platform/android/ and its sources are tracked, its outputs are not.
+platform/android/build/
+platform/android/.gradle/
+platform/android/local.properties
+*.apk

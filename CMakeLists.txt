@@ -40,6 +40,30 @@ if(DEFINED VITA_ELF_CREATE)
     add_link_options(-Wl,-q -Wl,--gc-sections -static -fno-short-enums -Wl,--no-warn-mismatch -Wl,-z,noexecstack)
 endif()
 
+if(ANDROID)
+    # Android (NDK toolchain file). SDL2 + gl4es live in deps/android/
+    # (see ANDROID_PLAN.md for how to fetch them by hand). The recompiler
+    # still runs on the host below (gen.py + the user's own IGI.exe).
+    set(IGI_ANDROID_DEPS "${CMAKE_SOURCE_DIR}/deps/android" CACHE PATH
+        "Directory holding the Android dependencies (SDL2, gl4es)")
+    set(IGI_SDL2_DIR "${IGI_ANDROID_DEPS}/SDL2" CACHE PATH "SDL2 source directory (2.30.10)")
+    set(IGI_GL4ES_DIR "${IGI_ANDROID_DEPS}/gl4es" CACHE PATH "gl4es source directory (pinned commit)")
+    if(NOT EXISTS "${IGI_SDL2_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "SDL2 not found at ${IGI_SDL2_DIR}. Fetch SDL2 2.30.10 "
+            "(https://github.com/libsdl-org/SDL/releases/download/release-2.30.10/SDL2-2.30.10.tar.gz) "
+            "and extract it to ${IGI_SDL2_DIR} (see ANDROID_PLAN.md).")
+    endif()
+    if(NOT EXISTS "${IGI_GL4ES_DIR}/CMakeLists.txt" OR NOT EXISTS "${IGI_GL4ES_DIR}/include/GL/gl.h")
+        message(FATAL_ERROR "gl4es not found at ${IGI_GL4ES_DIR}. Fetch gl4es at commit "
+            "8b1a3da5d2331d0f88b70be25963182d46eed857 "
+            "(https://github.com/ptitSeb/gl4es/archive/8b1a3da5d2331d0f88b70be25963182d46eed857.tar.gz) "
+            "and extract it to ${IGI_GL4ES_DIR} (see ANDROID_PLAN.md).")
+    endif()
+    if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
+        message(WARNING "Android ABI is ${ANDROID_ABI}; this port targets arm64-v8a only")
+    endif()
+endif()
+
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen")
 file(GLOB RECOMP_TOOLS "${CMAKE_SOURCE_DIR}/tools/recomp/*.py")
@@ -81,16 +105,24 @@ endif()
 file(GLOB RUNTIME_SOURCES CONFIGURE_DEPENDS runtime/src/*.c)
 file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/src/*.c)
 
-add_executable(igi ${RUNTIME_SOURCES} ${SHIM_SOURCES})
-target_include_directories(igi PRIVATE runtime/include shim/include "${GEN_DIR}")
-target_compile_options(igi PRIVATE -Wall -Wextra -fwrapv -fno-strict-aliasing -fsigned-char)
-target_compile_definitions(igi PRIVATE IGI_PORT_VERSION="${IGI_PORT_VERSION}")
+if(ANDROID)
+    # Android apps load native code as a shared library; SDLActivity loads
+    # "SDL2" then "main" (libmain.so). The entry point is SDL_main (main.c).
+    add_library(main SHARED ${RUNTIME_SOURCES} ${SHIM_SOURCES})
+    set(IGI_TARGET main)
+else()
+    add_executable(igi ${RUNTIME_SOURCES} ${SHIM_SOURCES})
+    set(IGI_TARGET igi)
+endif()
+target_include_directories(${IGI_TARGET} PRIVATE runtime/include shim/include "${GEN_DIR}")
+target_compile_options(${IGI_TARGET} PRIVATE -Wall -Wextra -fwrapv -fno-strict-aliasing -fsigned-char)
+target_compile_definitions(${IGI_TARGET} PRIVATE IGI_PORT_VERSION="${IGI_PORT_VERSION}")
 # Sampling profiler (runtime/src/profile.c): hooks in the generated code and a
 # sampling thread; writes profile.txt / igi_profile.txt. No cost when OFF.
 option(IGI_PROFILE "Build with the sampling profiler" OFF)
 if(IGI_PROFILE)
     target_compile_definitions(igi_recomp PUBLIC IGI_PROFILE)
-    target_compile_definitions(igi PRIVATE IGI_PROFILE)
+    target_compile_definitions(${IGI_TARGET} PRIVATE IGI_PROFILE)
 endif()
 
 if(VITA)
@@ -171,6 +203,22 @@ if(VITA)
              "${IGI_BOOT_FONTS}/boot.font" font/boot.font
              "${IGI_BOOT_FONTS}/boot_small.font" font/boot_small.font
              "${CMAKE_SOURCE_DIR}/platform/vita/fonts/OFL.txt" font/Oswald-OFL.txt)
+elseif(ANDROID)
+    # SDL2 + gl4es (validated above). SDL2's CMake builds libSDL2.so;
+    # gl4es's CMake builds libGL.so (desktop GL on top of OpenGL ES).
+    add_subdirectory("${IGI_SDL2_DIR}" "${CMAKE_BINARY_DIR}/sdl2")
+    add_subdirectory("${IGI_GL4ES_DIR}" "${CMAKE_BINARY_DIR}/gl4es")
+    # gl4es's GL/gl.h (the renderer's GL includes resolve to it).
+    target_include_directories(${IGI_TARGET} PRIVATE "${IGI_GL4ES_DIR}/include")
+    find_library(IGI_GLESV3_LIB GLESv3)
+    find_library(IGI_EGL_LIB EGL)
+    find_library(IGI_ANDROID_LIB android)
+    find_library(IGI_LOG_LIB log)
+    target_link_libraries(${IGI_TARGET} PRIVATE igi_recomp SDL2::SDL2 GL
+        ${IGI_GLESV3_LIB} ${IGI_EGL_LIB} ${IGI_ANDROID_LIB} ${IGI_LOG_LIB} m)
+    # Cutscene video (Indeo 5) needs FFmpeg built for Android; without it
+    # the AVI cutscenes are skipped, like the desktop build without libavcodec.
+    message(STATUS "Android: AVI cutscenes skipped (FFmpeg for Android not built; see ANDROID_PLAN.md)")
 else()
     find_package(SDL2 REQUIRED)
     find_package(OpenGL REQUIRED)

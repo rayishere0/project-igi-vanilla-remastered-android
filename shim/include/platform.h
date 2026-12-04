@@ -65,6 +65,11 @@ void platform_push_key(uint8_t dik, int down);
 /* Key press/release as from a keyboard: DirectInput state + buffer and, for the
  * menu keys (Esc, Enter, arrows), the matching Win32 key messages. */
 void platform_key(uint8_t dik, int down);
+/* SDL scancode -> DirectInput DIK code / Win32 virtual key. Shared by the
+ * desktop and Android SDL backends (platform_sdl.c, platform_android.c); the
+ * tables live in platform_common.c. The argument is an SDL_Scancode. */
+uint8_t platform_sdl_to_dik(int scancode);
+uint32_t platform_sdl_to_vk(int scancode);
 /* Feed IGI_INPUT scripted events (testing aid); called from platform_pump. */
 void platform_scripted_input(void);
 

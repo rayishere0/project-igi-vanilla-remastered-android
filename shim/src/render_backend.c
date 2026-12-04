@@ -14,6 +14,8 @@
 #include <OpenGL/gl.h>
 #elif defined(__vita__)
 #include <vitaGL.h>
+#elif defined(__ANDROID__)
+#include <GL/gl.h>   /* gl4es: desktop GL on top of OpenGL ES (see ANDROID_PLAN.md) */
 #else
 #include <GL/gl.h>
 #endif
@@ -29,6 +31,15 @@ static FrameParams B;
 void bk_params(const void *p)
 {
     B = *(const FrameParams *)p;
+}
+
+/* The game image's placement inside the drawable (see render_backend.h). */
+void render_backend_viewport(int *x, int *y, int *w, int *h)
+{
+    *x = B.vp_x;
+    *y = B.vp_y;
+    *w = B.vp_w;
+    *h = B.vp_h;
 }
 
 /* State setup and draw-call time (single thread with timing on). */

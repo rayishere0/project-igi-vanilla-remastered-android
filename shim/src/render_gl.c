@@ -22,6 +22,8 @@
 #elif defined(__vita__)
 #include <vitaGL.h>
 #include <psp2/kernel/threadmgr.h>
+#elif defined(__ANDROID__)
+#include <GL/gl.h>   /* gl4es: desktop GL on top of OpenGL ES (see ANDROID_PLAN.md) */
 #else
 #include <GL/gl.h>
 #endif
