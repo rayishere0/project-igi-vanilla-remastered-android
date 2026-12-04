@@ -122,11 +122,12 @@ int android_settings_onscreen_buttons(void)
 
 int android_settings_aspect_keep(void)
 {
-    /* The game is 4:3; keep (pillarbox) is the default so circles stay
-     * circles on a wide phone display. Only an explicit aspect=fill in
-     * igi.cfg stretches the image to fill the display. */
+    /* True 16:9 widescreen is the default: the game fills the whole phone
+     * screen and the renderer widens the horizontal FOV to match, so
+     * nothing is stretched and circles stay round. Only an explicit
+     * aspect=keep in igi.cfg restores the 4:3 pillarbox (black bars). */
     const char *v = android_cfg_get("aspect");
-    return !v || strcmp(v, "fill") != 0;
+    return v && strcmp(v, "keep") == 0;
 }
 
 #endif

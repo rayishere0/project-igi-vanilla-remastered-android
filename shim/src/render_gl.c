@@ -200,9 +200,13 @@ static int rt_w = 640, rt_h = 480;       /* game resolution */
 static int fb_w = 640, fb_h = 480;       /* drawable size in pixels */
 static int vp_x, vp_y, vp_w = 640, vp_h = 480;   /* game image inside the drawable (aspect kept) */
 
-/* Output framing: 1 = stretch to fill the display, 0 = keep 4:3 with black bars.
- * IGI_ASPECT=fill|keep on desktop, "aspect=fill|keep" in ux0:data/igi/igi.cfg on
- * the Vita, "aspect=fill|keep" in <storage>/igi.cfg on Android (default keep). */
+/* Output framing: 1 = fill the display, 0 = keep 4:3 with black bars.
+ * Filling is true widescreen, not a stretch: the backend widens the
+ * horizontal FOV to match the display aspect (see apply_transforms), so
+ * circles stay round. IGI_ASPECT=fill|keep on desktop,
+ * "aspect=fill|keep" in ux0:data/igi/igi.cfg on the Vita,
+ * "aspect=keep|widescreen" in <storage>/igi.cfg on Android (default
+ * widescreen; aspect=keep restores the pillarbox). */
 static int aspect_fill = -1;
 
 /* Culling override for diagnosis: 0 normal, 1 off, 2 flipped (cull=off|flip). */
@@ -247,13 +251,14 @@ static int z_remap = 1;
 static void load_aspect_setting(void)
 {
     /* Aspect comes from the central settings store (vita_settings.c), which owns
-     * igi.cfg: keep = 4:3 with bars, fill = stretch to the display. IGI_ASPECT
+     * igi.cfg: keep = 4:3 with bars, fill = fill the display. IGI_ASPECT
      * on the desktop still overrides it for quick tests. The diagnostic-only
      * zremap/cull keys are read here from the file directly (they are not part
      * of the options screen). On Android the Vita store defaults to fill and
      * reads a different igi.cfg path (<external>/pc/igi.cfg), so Android owns
-     * the key itself and defaults to keep -- the game is 4:3 and stretching
-     * it to a wide phone display distorts it. */
+     * the key itself and defaults to widescreen -- the game fills the phone
+     * display and the backend widens the horizontal FOV to match, so it is
+     * not stretched. aspect=keep in igi.cfg restores the 4:3 pillarbox. */
 #if defined(__ANDROID__)
     aspect_fill = !android_settings_aspect_keep();
 #else

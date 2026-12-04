@@ -1150,6 +1150,23 @@ static void apply_transforms(const DrawCmd *d)
     /* D3D clip-space z is [0, w]; GL wants [-w, w]: z' = 2z - w. */
     float p[16];
     mat_copy(p, d->proj);
+    /* True widescreen: when the game image is wider than the 4:3 render
+     * target, widen the horizontal field of view so the image is not
+     * stretched. A D3D perspective projection has xScale =
+     * 1/(aspect*tan(vfov/2)) in M[0][0]; scaling it by (render-target
+     * aspect)/(viewport aspect) keeps the vertical FOV and widens the
+     * horizontal FOV to match the viewport, so circles stay round and
+     * people do not look fat. Only perspective projections are widened
+     * (M[2][3]==1, M[3][3]==0); orthographic projections (menus, HUD)
+     * are left alone. With a 4:3 viewport (aspect=keep pillarbox) the
+     * factor is 1, so nothing changes there. */
+    if (B.vp_w > 0 && B.vp_h > 0 && B.rt_w > 0 && B.rt_h > 0) {
+        float rt_aspect = (float)B.rt_w / (float)B.rt_h;
+        float vp_aspect = (float)B.vp_w / (float)B.vp_h;
+        if (vp_aspect > rt_aspect && fabsf(d->proj[11] - 1.0f) < 0.001f &&
+            fabsf(d->proj[15]) < 0.001f && d->proj[0] != 0.0f)
+            p[0] = d->proj[0] * (rt_aspect / vp_aspect);
+    }
     int remap = use_z_remap();
     if (remap)
         c_depthrange(d->vp_minz, d->vp_maxz);

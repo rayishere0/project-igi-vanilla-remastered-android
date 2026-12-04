@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add the port's "Vita" options screen to the game's menus.
+"""Add the port's "Customize" options screen to the game's menus.
 
 The port exposes its run-time settings (shim/src/vita_settings.c) through the
 game's own menu widgets. This script edits the compiled menu scripts
@@ -8,10 +8,11 @@ game's own menu widgets. This script edits the compiled menu scripts
   - add a new MenuScreen (id 980) built from the game's ToggleBox and ListBox
     widgets, one row per setting, whose Get/Set/Fill scripts are the Vita_*
     script functions the runtime registers (runtime/src/vita_menu.c);
-  - add a "Vita" entry to the Options/Configuration screen that opens it, in
+  - add a "Customize" entry to the Options/Configuration screen that opens it, in
     both mainmenu.qvm (main menu) and ingamemenu.qvm (pause menu).
 
-The row titles are menu texts ("LOCAL:<lang>/Vita_<key>") added to every
+The screen was "Vita" / "Vita Settings" before Ray renamed it (2026-12-05). The
+row titles are menu texts ("LOCAL:<lang>/Vita_<key>") added to every
 language's menusystem.res (tools/res/resfile.py), so they are translated like
 the rest of the game; the ListBox value labels come from the runtime (English
 short labels such as 16:9 / Drag / Zoom / x1.0).
@@ -71,7 +72,7 @@ TITLES = {
     "UpdateCheck": {"english": "Check for updates",   "portuguese": "Buscar atualiz."},
 }
 # The screen's own title.
-SCREEN_TITLE = {"english": "Vita Settings", "portuguese": "Ajustes do Vita"}
+SCREEN_TITLE = {"english": "Customize", "portuguese": "Personalizar"}
 
 LANGS = ("english", "french", "german", "italian", "spanish", "USA", "portuguese")
 
@@ -172,7 +173,7 @@ def vita_screen(commit_action):
     script drop, so every real row applies both on change and on commit."""
     sacrifice = sacrifice_frame()
     title = menuframe("", 95, 161, 455, 26, 0, 4, 4, False,
-                      menutext("Vita Settings", "", "font3.fnt", 1))
+                      menutext("Customize", "", "font3.fnt", 1))
     rows = []
     y = 189
     wid = FIRST_WIDGET
@@ -183,18 +184,18 @@ def vita_screen(commit_action):
     rows_frame = menuframe("", 95, 185, 455, 26, 1, 4, 2, False, *rows)
     okcancel = menuframe("OK/Cancel", 555, 400, 80, 80, 1, 4, 4, False,
                          menutext("OK", commit_action, "font3.fnt", 2, "menu_ok"))
-    return qvm.Call("Task_New", [VITA_SCREEN, S("MenuScreen"), S("Vita Settings"), S("mainmenu.pic"),
+    return qvm.Call("Task_New", [VITA_SCREEN, S("MenuScreen"), S("Customize"), S("mainmenu.pic"),
                                  100, 163, 540, 470, S(commit_action), S(""), S(commit_script()),
                                  sacrifice, title, rows_frame, okcancel])
 
 
 def add_entry(rows_frame, click):
-    """Add a 'Vita' MenuText row to an Options screen's list frame (idempotent)."""
+    """Add a 'Customize' MenuText row to an Options screen's list frame (idempotent)."""
     for kid in rows_frame.args:
         if isinstance(kid, qvm.Call) and len(kid.args) > 6 and kid.args[6] == click:
             return False
     # MenuText(id, "MenuText", textkey, fallback, font, colour, click, sound)
-    entry = qvm.Call("Task_New", [-1, S("MenuText"), S("Vita"), S("Vita"), S("font3.fnt"), 2, S(click), S("")])
+    entry = qvm.Call("Task_New", [-1, S("MenuText"), S("Customize"), S("Customize"), S("font3.fnt"), 2, S(click), S("")])
     rows_frame.args.append(entry)
     return True
 
@@ -258,7 +259,7 @@ def patch_ingame_menu(script):
 # ---- .res helpers (row titles) ---------------------------------------------
 
 def add_titles(blob, lang):
-    """Add the Vita row titles and the Vita entry label to a menusystem.res."""
+    """Add the row titles and the Customize entry label to a menusystem.res."""
     res = resfile.ResFile.parse(blob)
     prefix = None
     for name, c in res.resources():
@@ -270,8 +271,7 @@ def add_titles(blob, lang):
     wanted = {}
     for _kind, key, _fn, en in ROWS:
         wanted["Vita_" + key] = TITLES[key].get(lang, TITLES[key]["english"])
-    wanted["Vita"] = {"portuguese": "Vita"}.get(lang, "Vita")
-    wanted["Vita Settings"] = SCREEN_TITLE.get(lang, SCREEN_TITLE["english"])
+    wanted["Customize"] = {"portuguese": "Personalizar"}.get(lang, "Customize")
 
     for shortkey, text in wanted.items():
         full = "%s/%s" % (prefix, shortkey)

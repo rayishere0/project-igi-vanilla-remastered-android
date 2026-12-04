@@ -2,7 +2,10 @@
  *
  * This mirrors tools/vita_menu/build_menu.py and tools/qvm/qvm.py in C: it
  * decodes a "LOOP" version-8 compiled menu script into a small node tree, adds
- * the Vita options screen (id 980) and the "Vita" entry, and re-encodes it. The
+ * the "Customize" options screen (id 980) and the "Customize" entry, and
+ * re-encodes it. The screen was "Vita" / "Vita Settings" before Ray renamed it
+ * (2026-12-05); the patch renames an earlier build's "Vita" entry and title in
+ * place, so a device that already ran the old patch is fixed too. The
  * encoding reproduces qvm.py's _Encoder byte for byte (same identifier/string
  * table order with new entries appended, same sized opcodes), so the patched
  * file is identical to the one the Python tool produces. A parse failure or an
@@ -914,7 +917,7 @@ static Node *vita_screen(Ctxp *x, const char *commit_action)
 {
     Node *sacrifice = sacrifice_frame(x);
 
-    Node *tkid = menutext(x, "", "Vita Settings", "font3.fnt", 1, "", "");
+    Node *tkid = menutext(x, "", "Customize", "font3.fnt", 1, "", "");
     Node *title = menuframe(x, "", 95, 161, 455, 26, 0, 4, 4, 0, &tkid, 1);
 
     Node *rows[N_ROWS];
@@ -930,7 +933,7 @@ static Node *vita_screen(Ctxp *x, const char *commit_action)
     Node *okcancel = menuframe(x, "OK/Cancel", 555, 400, 80, 80, 1, 4, 4, 0, &okkid, 1);
 
     Node *screen = node_call(x, "Task_New",
-                             int_(x, VITA_SCREEN), str_(x, "MenuScreen"), str_(x, "Vita Settings"),
+                             int_(x, VITA_SCREEN), str_(x, "MenuScreen"), str_(x, "Customize"),
                              str_(x, "mainmenu.pic"), int_(x, 100), int_(x, 163), int_(x, 540),
                              int_(x, 470), str_(x, commit_action), str_(x, ""),
                              str_(x, commit_script(x)),
@@ -1014,17 +1017,76 @@ static Node *rows_frame_of(const Node *screen)
     return best;
 }
 
-/* Add a 'Vita' MenuText entry to a row frame if not already present (keyed on
- * the Click script at arg index 6), build_menu.py add_entry(). */
+/* Add a 'Customize' MenuText entry to a row frame if not already present
+ * (keyed on the Click script at arg index 6), build_menu.py add_entry().
+ * An entry an earlier build added as 'Vita' is renamed to 'Customize' in
+ * place, so a menu file patched before the rename is fixed without needing
+ * its .orig backup. */
 static void add_entry(Ctxp *x, Node *rows_frame, const char *click)
 {
     for (int i = 0; i < rows_frame->nargs; i++) {
         Node *kid = rows_frame->args[i];
-        if (node_is_call(kid, "Task_New") && kid->nargs > 6 && arg_is_str(kid, 6, click))
+        if (!node_is_call(kid, "Task_New") || kid->nargs <= 6)
+            continue;
+        if (arg_is_str(kid, 6, click)) {
+            /* This entry already opens the screen: make sure it reads
+             * "Customize", not the old "Vita" label. */
+            if (arg_is_str(kid, 3, "Vita")) {
+                Node *key = node_str(x, "Customize");
+                if (key)
+                    kid->args[3] = key;
+                if (arg_is_str(kid, 2, "Vita")) {
+                    Node *name = node_str(x, "Customize");
+                    if (name)
+                        kid->args[2] = name;
+                }
+            }
             return;   /* already there */
+        }
     }
-    Node *entry = menutext(x, "Vita", "Vita", "font3.fnt", 2, click, "");
+    Node *entry = menutext(x, "Customize", "Customize", "font3.fnt", 2, click, "");
     node_add(x, rows_frame, entry);
+}
+
+/* True if any MenuText in the tree has the given text key (arg index 3). */
+static int find_menutext_key(const Node *n, const char *key)
+{
+    if (!n || n->kind != N_CALL)
+        return 0;
+    if (node_is_call(n, "Task_New") && n->nargs > 3 && arg_is_str(n, 1, "MenuText") &&
+        arg_is_str(n, 3, key))
+        return 1;
+    for (int i = 0; i < n->nargs; i++) {
+        if (find_menutext_key(n->args[i], key))
+            return 1;
+    }
+    return 0;
+}
+
+static int script_has_menutext_key(const Script *s, const char *key)
+{
+    for (int i = 0; i < s->nstmts; i++) {
+        if (find_menutext_key(s->stmts[i], key))
+            return 1;
+    }
+    return 0;
+}
+
+/* Rename a "Vita Settings" screen title to "Customize" in place (the title
+ * MenuText's key, arg 3). Used for a file an earlier build already patched,
+ * so it is fixed without its .orig backup. */
+static void rename_title_texts(Ctxp *x, Node *n)
+{
+    if (!n || n->kind != N_CALL)
+        return;
+    if (node_is_call(n, "Task_New") && n->nargs > 3 && arg_is_str(n, 1, "MenuText") &&
+        arg_is_str(n, 3, "Vita Settings")) {
+        Node *key = node_str(x, "Customize");
+        if (key)
+            n->args[3] = key;
+    }
+    for (int i = 0; i < n->nargs; i++)
+        rename_title_texts(x, n->args[i]);
 }
 
 /* Patch a parsed script. is_main selects the main-menu vs pause-menu wording.
@@ -1046,11 +1108,22 @@ static int patch_script(Ctxp *x, Script *s, int is_main)
                                       : afmt(x, "MenuManager_PushScreen(%d)\n", VITA_SCREEN);
     add_entry(x, frame, entry_click);
 
-    if (!script_find_screen(s, VITA_SCREEN)) {
+    Node *screen980 = (Node *)script_find_screen(s, VITA_SCREEN);
+    if (!screen980) {
         const char *commit = is_main ? "MenuManager_RequestScreen(904, TRUE)"
                                      : "MenuManager_PopScreen(TRUE)";
         Node *screen = vita_screen(x, commit);
         node_add(x, mgr, screen);
+    } else {
+        /* Already patched by an earlier build: rename its title from
+         * "Vita Settings" to "Customize" (the screen's own name, arg 2,
+         * and the title MenuText). */
+        if (arg_is_str(screen980, 2, "Vita Settings")) {
+            Node *name = node_str(x, "Customize");
+            if (name)
+                screen980->args[2] = name;
+        }
+        rename_title_texts(x, screen980);
     }
     return !x->failed;
 }
@@ -1116,9 +1189,12 @@ static void patch_file(const char *name, int is_main)
     if ((size_t)snprintf(orig, sizeof(orig), "%s.orig", path) >= sizeof(orig))
         return;
 
-    /* The live file: if it already carries the Vita screen the patch is done,
-     * so leave it (and its backup) untouched -- the menu file is written at most
-     * once, like igi_controls.c's backup_config, not on every launch. */
+    /* The live file: if it already carries the screen AND the "Customize"
+     * entry the patch is done, so leave it (and its backup) untouched --
+     * the menu file is written at most once, like igi_controls.c's
+     * backup_config, not on every launch. A file an earlier build patched
+     * as "Vita" (screen present, entry still "Vita") is NOT done: it is
+     * re-patched below, from the .orig backup when one exists. */
     uint32_t live_len = 0;
     uint8_t *live = read_file(path, &live_len);
     if (!live)
@@ -1128,7 +1204,8 @@ static void patch_file(const char *name, int is_main)
         Ctxp x0 = { &a0, 0 };
         Script s0;
         int done_already = script_parse(&x0, live, live_len, &s0) && !x0.failed &&
-                           script_find_screen(&s0, VITA_SCREEN);
+                           script_find_screen(&s0, VITA_SCREEN) &&
+                           script_has_menutext_key(&s0, "Customize");
         script_dispose(&s0);
         arena_free(&a0);
         if (done_already) {
@@ -1202,7 +1279,7 @@ static void patch_file(const char *name, int is_main)
     if (!write_file(path, out, outlen))
         rt_log("menu patch: %s: cannot write patched menu", name);
     else
-        rt_log("menu patch: %s: added the Vita options screen", name);
+        rt_log("menu patch: %s: added the Customize options screen", name);
     free(out);
 }
 

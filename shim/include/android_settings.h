@@ -39,10 +39,11 @@ int android_settings_front_touch(void);
  * icon, right large circular fire button (bullet icon) + aim + sprint +
  * bottom-right cluster. Do NOT use the Vita's rect+letter button look. */
 int android_settings_onscreen_buttons(void);
-/* Aspect framing. igi.cfg aspect=keep|fill, default keep: the game is 4:3,
- * so keep renders it pillarboxed (black bars on the sides) instead of
- * stretching it to the wide phone display. aspect=fill opts back into the
- * stretch. The renderer's Vita settings store defaults to fill and reads a
+/* Aspect framing. igi.cfg aspect=keep|widescreen, default widescreen: the
+ * game fills the whole phone display and the renderer widens the
+ * horizontal FOV to match, so nothing is stretched and circles stay
+ * round. aspect=keep restores the 4:3 pillarbox (black bars on the
+ * sides). The renderer's Vita settings store defaults to fill and reads a
  * different igi.cfg path, so Android owns this key itself. */
 int android_settings_aspect_keep(void);
 
