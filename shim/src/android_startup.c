@@ -968,9 +968,13 @@ static int startup_run_video(void)
         rt_log("startup: intro video unavailable; skipping to the game");
         return 0;
     }
-    /* Cover the phone panel while preserving the movie's pixels. A wider
-     * phone crops the movie vertically; a taller display crops it sideways. */
-    float scale = startup_clampf(fmaxf((float)startup_dw / (float)vid.vw,
+    /* Fit the whole movie inside the phone panel (pillarbox), preserving
+     * the movie's aspect. The intro is a 4:3 cinematic; cover (fmaxf)
+     * would scale it to fill the panel and crop the top and bottom --
+     * 360 of 1080 rows on a 2400x1080 phone -- cutting into the logo and
+     * any subtitles. Pillarbox side bars are the correct framing for a
+     * 4:3 movie on a 16:9 phone (PR #1 behaviour). */
+    float scale = startup_clampf(fminf((float)startup_dw / (float)vid.vw,
                                         (float)startup_dh / (float)vid.vh),
                                   0.0f, 1e9f);
     float dw = (float)vid.vw * scale, dh = (float)vid.vh * scale;

@@ -638,12 +638,16 @@ static int draw_is_full_target(const DrawCmd *d)
     }
     if (min_x > max_x)
         return 0;
-    /* Within a couple of game pixels of every edge. */
+    /* Within a few game pixels of every edge. */
     /* Game fullscreen quads can land a few raster pixels inside the logical
-     * edge because of half-pixel conventions. Keep a small proportional
-     * tolerance so they still cover the phone framebuffer. */
-    float edge_x = (float)B.rt_w * 0.01f;
-    float edge_y = (float)B.rt_h * 0.01f;
+     * edge because of half-pixel conventions, and the menu backdrop itself
+     * can be drawn slightly inset. Keep a 5% tolerance so a backdrop that
+     * does not span the target to the pixel still covers the phone
+     * framebuffer instead of falling back to the centred 4:3 rect (black
+     * bars). World geometry is protected from this by apply_transforms,
+     * which never treats a perspective-projected draw as a backdrop. */
+    float edge_x = (float)B.rt_w * 0.05f;
+    float edge_y = (float)B.rt_h * 0.05f;
     return min_x <= edge_x && max_x >= (float)B.rt_w - edge_x && min_y <= edge_y &&
            max_y >= (float)B.rt_h - edge_y;
 }
@@ -652,11 +656,31 @@ static int draw_is_full_target(const DrawCmd *d)
  * pre-transformed vertices. The game leaves its perspective matrix active for
  * those draws; menu/HUD passes switch to an orthographic projection. World
  * draws must share the full phone viewport with the ordinary perspective path,
- * or terrain and objects slide apart during camera motion. */
+ * or terrain and objects slide apart during camera motion.
+ *
+ * Classify from the projection matrix the draw was recorded with
+ * (DrawCmd.proj, the game's own matrix at record time), NOT from RHW
+ * variation: a perspective matrix has M[2][3]==1, M[3][3]==0 (the same test
+ * apply_transforms uses for the FOV widening); an orthographic matrix has
+ * M[2][3]==0, M[3][3]==1. This is deterministic — it cannot misclassify a
+ * flat or distant world surface, whose RHW barely varies and which the old
+ * RHW heuristic (0.0005 absolute floor) therefore read as a 2D widget and
+ * drew in the centred 4:3 rect, tearing the world apart. The RHW test is
+ * kept only as a fallback for a degenerate/identity projection matrix. */
 static int draw_is_perspective_projected(const DrawCmd *d)
 {
     if (!d->L.pretransformed || d->A.vbo != 0 || d->L.pos_size != 4 || d->nv < 3 || !d->A.pos)
         return 0;
+    /* Perspective projection recorded with this draw: world geometry. */
+    if (fabsf(d->proj[11] - 1.0f) < 0.001f && fabsf(d->proj[15]) < 0.001f)
+        return 1;
+    /* Orthographic projection recorded with this draw: 2D menu/HUD. */
+    if (fabsf(d->proj[11]) < 0.001f && fabsf(d->proj[15] - 1.0f) < 0.001f)
+        return 0;
+    /* Degenerate projection (identity / unset): fall back to RHW variation,
+     * with a RELATIVE tolerance so distant geometry (small RHW) still counts.
+     * A constant RHW far from 1.0 is a flat world surface at fixed depth,
+     * not a 2D widget (2D uses RHW ~ 1.0). */
     int stride = d->A.stride > 0 ? d->A.stride : (int)(4 * sizeof(float));
     const char *base = (const char *)d->A.pos;
     float first_rhw = 0.0f;
@@ -668,13 +692,15 @@ static int draw_is_perspective_projected(const DrawCmd *d)
             continue;
         if (valid == 0)
             first_rhw = rhw;
-        else if (fabsf(rhw - first_rhw) > 0.0005f * fmaxf(1.0f, fabsf(first_rhw)))
+        else if (fabsf(rhw - first_rhw) > 1e-3f * fmaxf(fabsf(first_rhw), 1e-4f))
             varied++;
         valid++;
     }
-    /* A world-projected batch carries varying inverse-depth RHW; 2D widgets
-     * use a constant RHW and stay on the authored UI canvas. */
-    return valid >= 3 && varied * 2u >= valid;
+    if (valid >= 3 && varied * 2u >= valid)
+        return 1;
+    if (valid >= 3 && fabsf(first_rhw - 1.0f) > 0.01f)
+        return 1;
+    return 0;
 }
 
 static void load_screen_ortho_mode(int texel_snap, int full, int perspective_projected)
@@ -822,8 +848,12 @@ void bk_quad(const void *p)
     /* A blit that covers the whole render target is a backdrop (menu
      * scenery): stretch it to fill the screen, as for a full-target 2D
      * draw above. Any other blit is a UI element and keeps the centred
-     * aspect-preserving rect. */
-    load_screen_ortho_mode(0, q->dr.l <= 0 && q->dr.t <= 0 && q->dr.r >= B.rt_w && q->dr.b >= B.rt_h, 0);
+     * aspect-preserving rect. Same 5% tolerance as draw_is_full_target:
+     * a backdrop blit drawn slightly inset still counts as full-screen. */
+    int edge_x = (int)((float)B.rt_w * 0.05f);
+    int edge_y = (int)((float)B.rt_h * 0.05f);
+    load_screen_ortho_mode(0, q->dr.l <= edge_x && q->dr.t <= edge_y &&
+                              q->dr.r >= B.rt_w - edge_x && q->dr.b >= B.rt_h - edge_y, 0);
     float m[16];
     ortho_matrix(0, B.rt_w, B.rt_h, 0, -1, 1, m);
     c_load_matrix(GL_PROJECTION, m);
@@ -1296,8 +1326,14 @@ static void apply_states_now(const DrawCmd *d)
 static void apply_transforms(const DrawCmd *d)
 {
     if (d->L.pretransformed) {
-        int full = draw_is_full_target(d);
-        int perspective_projected = !full && draw_is_perspective_projected(d);
+        /* World geometry first: a perspective-projected draw is never a menu
+         * backdrop, even when it spans the whole render target (large terrain
+         * meshes and ground planes do). Only a non-world draw that covers the
+         * target is a backdrop. The old order (full first) let a full-screen
+         * terrain draw take the cover crop (top/bottom cut) while neighbouring
+         * world draws did not, tearing the world apart vertically. */
+        int perspective_projected = draw_is_perspective_projected(d);
+        int full = !perspective_projected && draw_is_full_target(d);
         load_screen_ortho_mode(d->stage[0].tex && d->stage[0].magf == GL_NEAREST, full,
                                perspective_projected);
         return;

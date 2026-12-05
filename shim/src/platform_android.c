@@ -728,8 +728,6 @@ static int tap_click;   /* > 0: a tap click is held, released after this many po
 static int menu_active, menu_clicking, menu_last_x, menu_last_y, menu_origin_x, menu_origin_y;
 static int menu_moved, menu_frames;
 static float menu_acc_x, menu_acc_y;
-static uint8_t menu_arrow_key;
-static unsigned menu_arrow_key_frames;
 /* OpenIGI Pointer: the finger IS the pointer. A tap's click is deferred
  * until the cursor has actually arrived on the tapped point (a one-shot
  * snap undershoots -- the menu scales the motion it reads -- and the
@@ -798,62 +796,32 @@ static int menu_seek_step(int32_t gx, int32_t gy)
     return 0;
 }
 
-/* Activate a focusable menu widget by the finger's mapped game coordinates.
- * Driving it through the game's command field avoids depending on a synthetic
- * mouse message being consumed in the same frame as the final cursor step.
- * Scroll lists and other non-widget menu areas still use the mouse path below. */
-static int touch_activate_menu_widget(int32_t gx, int32_t gy)
+/* Press the live widget under a tap point (game coords), if any. Returns 1
+ * if a widget was pressed. The widget rects are the game's own clickable
+ * areas (igi_menu_widgets), so this is exact -- it needs no pixel-perfect
+ * cursor and cannot land on the wrong item. The D-pad presses widgets
+ * this way (the -7 command field); the tap does the same. (PR #6.)
+ *
+ * d591cf0e replaced this with a nearest-widget search inside a 64 game-px
+ * margin, which activates the WRONG widget in dense screens (configuration
+ * rows are closer than 64px apart) and injected arrow keys for wide rows.
+ * Restored to exact containment: the tap must be inside the widget rect
+ * (plus a small 8px margin for finger imprecision -- far too small to reach
+ * a neighbouring row). The game's own widget activation handles selector
+ * rows correctly, exactly as the D-pad does; no arrow-key injection. */
+static int menu_tap_activate(int32_t gx, int32_t gy)
 {
-    /* A finger's contact point is much less precise than a mouse cursor. The
-     * menu UI is also drawn on a 4:3 logical surface before it is placed on a
-     * wide Android drawable, so use a generous distance around each live
-     * widget and let the nearest widget own the tap. */
-    const int32_t margin = 64;
-    IgiMenuWidget widgets[32];
+    const int32_t margin = 8;
+    IgiMenuWidget v[64];
     int focus = -1;
-    int n = igi_menu_widgets(widgets, (int)(sizeof(widgets) / sizeof(widgets[0])), &focus);
+    int n = igi_menu_widgets(v, 64, &focus);
     (void)focus;
-    int best = -1;
-    int64_t best_d2 = INT64_MAX;
     for (int i = 0; i < n; i++) {
-        const IgiMenuWidget *w = &widgets[i];
-        int32_t dx = gx < w->x ? w->x - gx : gx >= w->x + w->w ? gx - (w->x + w->w - 1) : 0;
-        int32_t dy = gy < w->y ? w->y - gy : gy >= w->y + w->h ? gy - (w->y + w->h - 1) : 0;
-        int64_t d2 = (int64_t)dx * dx + (int64_t)dy * dy;
-        if (d2 < best_d2) {
-            best_d2 = d2;
-            best = i;
-        }
-    }
-    /* Make the full visual control forgiving, including small menu labels and
-     * the slim arrow affordances on value rows. */
-    if (best >= 0 && best_d2 <= (int64_t)margin * margin) {
-        const IgiMenuWidget *w = &widgets[best];
-        /* The arrow selectors are wide option rows with arrow glyphs at both
-         * ends. Main-menu buttons can also be 120 px wide (Play Project IGI
-         * is exactly that size), so treating every wide widget as a selector
-         * swallowed button taps and emitted a direction key instead. Only
-         * route taps in the end zones of genuinely wide rows to the arrows;
-         * taps on ordinary buttons, including Play, activate the widget. */
-        int arrow_zone = w->w / 4;
-        if (arrow_zone > 40)
-            arrow_zone = 40;
-        if (arrow_zone < 24)
-            arrow_zone = 24;
-        int arrow_left = w->w >= 160 && gx >= w->x - 16 && gx < w->x + arrow_zone;
-        int arrow_right = w->w >= 160 && gx >= w->x + w->w - arrow_zone && gx < w->x + w->w + 16;
-        if ((arrow_left || arrow_right) && gy >= w->y - margin && gy < w->y + w->h + margin) {
-            uint8_t key = arrow_left ? 0xCB : 0xCD; /* DIK_LEFT / DIK_RIGHT */
-            if (menu_arrow_key && menu_arrow_key != key)
-                platform_key(menu_arrow_key, 0);
-            if (menu_arrow_key != key)
-                platform_key(key, 1);
-            menu_arrow_key = key;
-            menu_arrow_key_frames = 0;
+        if (gx >= v[i].x - margin && gx < v[i].x + v[i].w + margin &&
+            gy >= v[i].y - margin && gy < v[i].y + v[i].h + margin) {
+            igi_menu_activate_widget(v[i].widget);
             return 1;
         }
-        igi_menu_activate_widget(widgets[best].widget);
-        return 1;
     }
     return 0;
 }
@@ -885,7 +853,7 @@ static void front_menu_touch(const TouchReport *t, int computer)
             /* Menus' small buttons (OK, Cancel, Resume, etc.) are more
              * reliable when activated by their live widget rectangle than by
              * a queued mouse-up at the last interpolated cursor position. */
-            if (!computer && touch_activate_menu_widget(gx, gy)) {
+            if (!computer && menu_tap_activate(gx, gy)) {
                 menu_active = menu_clicking = 0;
                 menu_click_pending = 0;
                 menu_seek_posted = 0;
@@ -1252,7 +1220,7 @@ static void front_touch(void)
         to_game(touch_menu_tap_x, touch_menu_tap_y, &gx, &gy);
         touch_menu_tap_pending = 0;
         menu_active = menu_clicking = 0;
-        if (!pad_capturing_key() && touch_activate_menu_widget(gx, gy)) {
+        if (!pad_capturing_key() && menu_tap_activate(gx, gy)) {
             menu_click_pending = 0;
             menu_seek_posted = 0;
             /* The same finger-up remains in TouchReport for one poll. Do not
@@ -1537,13 +1505,6 @@ void platform_pump(void)
     /* Touch (front panel): menu tap-to-click, gameplay drag-to-look, SPLIT
      * virtual stick. Runs every pump from the finger table, like the Vita. */
     front_touch();
-    /* Leave synthesized arrow presses visible to several guest input polls;
-     * immediate down/up events can otherwise vanish between menu updates. */
-    if (menu_arrow_key && ++menu_arrow_key_frames >= 4) {
-        platform_key(menu_arrow_key, 0);
-        menu_arrow_key = 0;
-        menu_arrow_key_frames = 0;
-    }
     /* Retire lifted fingers only after front_touch has consumed this frame's
      * report. The next poll then runs the normal release/tap path. */
     for (int i = 0; i < MAX_FINGERS; i++)
