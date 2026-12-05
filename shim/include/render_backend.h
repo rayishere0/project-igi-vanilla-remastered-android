@@ -46,6 +46,8 @@ typedef struct FrameParams {
     int cull_override;          /* 0 normal, 1 off, 2 flipped */
     int z_remap;                /* remap D3D clip z to GL's (before the diagnostic flip) */
     int timing;                 /* measure state/draw time (single thread only) */
+    int ui_state;               /* igi_ui_state(): 9 gameplay, 16 cutscene, else a menu (PR #10) */
+    int cursor_x, cursor_y;     /* the game's menu cursor, game coords; 0,0 when no menu is up (PR #10) */
 } FrameParams;
 
 enum { DIAG_NONE, DIAG_NO_BATCH, DIAG_NO_CULL, DIAG_FLIP_ZREMAP, DIAG_NO_SCREEN, DIAG_NO_3D, DIAG_DEPTH_LEQUAL,
@@ -155,6 +157,7 @@ typedef struct ButtonsCmd {
 } ButtonsCmd;
 
 void bk_params(const void *frame_params);
+void bk_begin_frame(const void *unused);  /* reset the per-frame backdrop flag (PR #10) */
 void bk_init(const void *unused);       /* viewport and clear after a mode set */
 void bk_invalidate_state(void);  /* forget all cached GL state (after raw GL calls elsewhere) */
 void bk_bars(const void *unused);       /* black bars around the game image */

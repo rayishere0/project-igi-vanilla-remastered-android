@@ -1108,6 +1108,45 @@ static void rename_title_texts(Ctxp *x, Node *n)
         rename_title_texts(x, n->args[i]);
 }
 
+/* PR #10 (Issue 1): widen the pause menu's rows frame so the panel fills
+ * more of the screen width (its tap targets get larger) without
+ * stretching -- the panel is re-laid out in game coordinates. The frame's
+ * rect is retail data (ingamemenu.qvm), so the widening is RELATIVE: the
+ * frame is expanded by 35 game px on each side (70 px wider), clamped to
+ * the 0..640 game width. Row height and text size are unchanged (uniform
+ * scale, no vertical stretch). The rows are children of the frame, laid
+ * out by the MenuFrame itself, so they spread/re-centre with the wider
+ * frame; if the device test shows the rows did NOT spread (still
+ * left-aligned/narrow), the frame's lineup/xsp needs adjusting -- a
+ * follow-up once the actual frame rect is known. The main-menu green box
+ * is NOT widened (Ray's hard requirement); this runs for the pause menu
+ * (is_main == 0) only. Frame args: X is args[4], W is args[6]
+ * (menuframe: -1, "MenuFrame", name, "", X, Y, W, H, ...). */
+static void widen_pause_frame(Ctxp *x, Node *frame)
+{
+    if (!frame || frame->nargs < 7)
+        return;
+    Node *xa = frame->args[4], *wa = frame->args[6];
+    if (!xa || xa->kind != N_INT || !wa || wa->kind != N_INT)
+        return;
+    int64_t old_x = xa->ival, old_w = wa->ival;
+    int64_t new_x = old_x - 35;
+    int64_t new_w = old_w + 70;
+    if (new_x < 0) {
+        new_w += new_x;   /* keep the right edge where the expansion put it */
+        new_x = 0;
+    }
+    if (new_x + new_w > 640)
+        new_w = 640 - new_x;
+    if (new_w <= old_w)
+        return;   /* already at the edge; nothing to gain */
+    Node *nx = int_(x, new_x), *nw = int_(x, new_w);
+    if (!nx || !nw)
+        return;
+    frame->args[4] = nx;
+    frame->args[6] = nw;
+}
+
 /* Patch a parsed script. is_main selects the main-menu vs pause-menu wording.
  * Returns 0 if the expected layout is absent (leave the file untouched). */
 static int patch_script(Ctxp *x, Script *s, int is_main)
@@ -1132,6 +1171,11 @@ static int patch_script(Ctxp *x, Script *s, int is_main)
      * the main menu. */
     if (!is_main)
         add_customise_entry(x, frame);
+
+    /* PR #10 (Issue 1): widen the pause menu's rows frame (panel) so it
+     * fills more of the screen width. Main menu (is_main) is untouched. */
+    if (!is_main)
+        widen_pause_frame(x, frame);
 
     Node *screen980 = (Node *)script_find_screen(s, VITA_SCREEN);
     if (!screen980) {

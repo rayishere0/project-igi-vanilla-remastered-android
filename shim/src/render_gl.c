@@ -346,8 +346,21 @@ static int render_menu_cover(void)
 static void send_params(void)
 {
     int menu_cover = render_menu_cover();
+    /* PR #10: pass the UI state and the menu cursor position to the backend
+     * (Issue 3a: the constant-RHW 2D classification must only apply when a
+     * menu is open; Issue 2: the backend suppresses the cursor sprite at
+     * the cursor position). igi_menu_cursor() returns 0 when no menu is up;
+     * the cursor is then reported as 0,0 and the backend gates on ui_state
+     * (a menu state), not on the position. All three fields are ints, so
+     * the diff loop below covers them like the rest. */
+    uint32_t ui = igi_ui_state();
+    int32_t cur_x = 0, cur_y = 0;
+    if (!igi_menu_cursor(&cur_x, &cur_y)) {
+        cur_x = 0;
+        cur_y = 0;
+    }
     FrameParams f = { rt_w, rt_h, fb_w, fb_h, vp_x, vp_y, vp_w, vp_h, menu_cover, diag_mode, cull_override,
-                      z_remap, fine_timing > 0 && !rq_on };
+                      z_remap, fine_timing > 0 && !rq_on, (int)ui, cur_x, cur_y };
     const int *a = (const int *)(const void *)&f, *b = (const int *)(const void *)&params_sent;
     int diff = !params_sent_valid;
     for (size_t i = 0; i < sizeof(f) / sizeof(int); i++)
@@ -511,6 +524,12 @@ void render_init(int w, int h)
 void render_begin_frame(void)
 {
     update_letterbox();
+    /* PR #10 (Issue 4): reset the backend's per-frame backdrop flag, once
+     * per presented frame, on the render thread (rq_exec runs it at once
+     * when the render thread is off). Without this the order rule in
+     * draw_is_full_target / bk_quad could only fire on the first menu
+     * frame and the menu background fell back to the centred 4:3 rect. */
+    rq_exec(bk_begin_frame, NULL, 0);
 }
 
 #if defined(__vita__)
