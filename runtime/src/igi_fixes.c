@@ -199,6 +199,33 @@ int igi_menu_widgets(IgiMenuWidget *out, int max, int *focus)
             rt_log("igi: menu widget %d: rect=(%d,%d,%dx%d) cls=0x%08X %s\n",
                    out[i].index, out[i].x, out[i].y, out[i].w, out[i].h,
                    out[i].cls, out[i].is_value ? "VALUE" : "button");
+        /* PR #11 (Issue 1): probe -- dump the raw widget object words
+         * (first 0x60 bytes / 16 dwords) for every widget in this window,
+         * once per window, so the real type field can be found by diffing
+         * a KNOWN MenuText (any main-menu button) against a KNOWN
+         * ListBox/ToggleBox (a Configurations or Customize value row).
+         * Offset 0x00 is a per-instance pointer, NOT a class pointer
+         * (all six main-menu widgets have different values), so it cannot
+         * identify the type; the field that is constant within a type but
+         * differs between MenuText and ListBox/ToggleBox is the real one.
+         * Do NOT guess another offset from this -- the probe result
+         * replaces the ww>=400 heuristic in the next round. To get a
+         * ListBox/ToggleBox probe, open Configurations (or Customize)
+         * and tap a row in the captured run. Grep logcat for
+         * "widget probe". */
+        for (int i = 0; i < n; i++) {
+            char buf[512];
+            int pos = snprintf(buf, sizeof(buf), "igi: widget probe %d:",
+                               out[i].index);
+            for (int k = 0; k < 16 && pos > 0 && (size_t)pos < sizeof(buf); k++) {
+                int m = snprintf(buf + pos, sizeof(buf) - (size_t)pos, " %08X",
+                                 RD32(out[i].widget + (uint32_t)(k * 4)));
+                if (m < 0)
+                    break;
+                pos += m;
+            }
+            rt_log("%s\n", buf);
+        }
     }
     if (focus)
         *focus = focus_idx;

@@ -170,6 +170,13 @@ void bk_sampler(const void *draw_stage);
 void bk_overlay(const void *overlay_cmd);
 /* On-screen touch buttons (semi-transparent rounded rects with a letter). */
 void bk_buttons(const void *buttons_cmd);
+
+/* PR #11 (Issue 4): look up a texture's surface size by GL name (defined in
+ * render_gl.c). Returns 1 and fills *w/*h when the texture was recorded at
+ * creation, 0 otherwise. The backend uses it to identify a menu backdrop
+ * by texture: a texture exactly the render-target size is a full-screen
+ * menu picture (mainmenu.pic). */
+int render_tex_size(uint32_t gl_tex, int *w, int *h);
 /* Single-thread mode with timing on: state setup and draw-call microseconds since the last call. */
 void bk_take_timing(uint64_t *state_us, uint64_t *gl_us);
 /* The game image's placement inside the drawable (set by bk_params each

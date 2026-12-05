@@ -629,6 +629,18 @@ void render_backend_2d_rect(int vx, int vy, int vw, int vh, int *x, int *y, int 
     fit_2d_rect(vx, vy, vw, vh, x, y, w, h);
 }
 
+/* PR #11 (Issue 4): is this texture exactly the render-target size?
+ * A full-screen menu picture (mainmenu.pic) is 640x480 = the game's
+ * render target. render_tex_size() reads the size recorded when the
+ * texture was created (render_gl.c). */
+static int tex_is_fullscreen(GLuint tex)
+{
+    int w = 0, h = 0;
+    if (!render_tex_size(tex, &w, &h))
+        return 0;
+    return B.rt_w > 0 && B.rt_h > 0 && w == B.rt_w && h == B.rt_h;
+}
+
 /* Does this pre-transformed draw cover (approximately) the whole render
  * target? That is the menu backdrop / full-screen 2D image: it is drawn
  * stretched to fill the screen (Ray's menu trick), while the UI box and
@@ -672,24 +684,53 @@ static int draw_is_full_target(const DrawCmd *d)
      * which never treats a perspective-projected draw as a backdrop. */
     float edge_x = (float)B.rt_w * 0.05f;
     float edge_y = (float)B.rt_h * 0.05f;
+    int done_entry = backdrop_done;
+    int result = 0;
     if (min_x <= edge_x && max_x >= (float)B.rt_w - edge_x && min_y <= edge_y &&
         max_y >= (float)B.rt_h - edge_y) {
         backdrop_done = 1;
-        return 1;
+        result = 1;
+    } else if (B.menu_cover && d->stage[0].tex != 0 &&
+               tex_is_fullscreen(d->stage[0].tex)) {
+        /* PR #11 (Issue 4): backdrop by TEXTURE, not by order. A draw whose
+         * texture is exactly the render-target size (640x480) is a
+         * full-screen menu picture (mainmenu.pic), whatever else was drawn
+         * first -- the order rule is a race the background can lose (some
+         * other large textured draw steals the backdrop slot, and the
+         * edge-exact test cannot save it because the background is inset
+         * by more than 5%). This is deterministic and does not depend on
+         * draw order. */
+        backdrop_done = 1;
+        result = 1;
+    } else if (B.menu_cover && !backdrop_done && d->stage[0].tex != 0 &&
+               (max_x - min_x) >= (float)B.rt_w * 0.5f &&
+               (max_y - min_y) >= (float)B.rt_h * 0.5f) {
+        /* PR #9: the backdrop is the FIRST large TEXTURED draw in a frame
+         * (draw order + texture, not size alone). Kept as a fallback for
+         * other menu pictures whose texture is not the render-target
+         * size. */
+        backdrop_done = 1;
+        result = 1;
     }
-    /* PR #9: the backdrop is the FIRST large TEXTURED draw in a frame
-     * (draw order + texture, not size alone). The green UI panel is also
-     * large, so a size rule alone stretches it (PR #8). A backdrop is a
-     * scenery image (textured) drawn first; the panel is drawn later, on
-     * top, and stays in the centred rect. When a backdrop is found,
-     * backdrop_done is set so later large draws are not backdrops. */
-    if (B.menu_cover && !backdrop_done && d->stage[0].tex != 0 &&
+    /* PR #11 (Issue 4): diagnostic -- log the first large textured draws
+     * in a menu frame (first 24 per launch) with their rect, texture,
+     * texture size, format and classification, so the next logcat names
+     * the backdrop draw and, if the order rule was the problem, the draw
+     * that stole the slot. Grep logcat for "backdrop?". */
+    if (B.menu_cover && d->stage[0].tex != 0 &&
         (max_x - min_x) >= (float)B.rt_w * 0.5f &&
         (max_y - min_y) >= (float)B.rt_h * 0.5f) {
-        backdrop_done = 1;
-        return 1;
+        static int backdrop_diag_logged;
+        if (backdrop_diag_logged < 24) {
+            backdrop_diag_logged++;
+            int tw = 0, th = 0;
+            render_tex_size(d->stage[0].tex, &tw, &th);
+            rt_log("igi: backdrop? rect=(%.0f,%.0f)-(%.0f,%.0f) tex=%u texsize=%dx%d pre=%d vbo=%u ps=%d done=%d -> %d\n",
+                   min_x, min_y, max_x, max_y, d->stage[0].tex, tw, th,
+                   d->L.pretransformed, d->A.vbo, d->L.pos_size, done_entry, result);
+        }
     }
-    return 0;
+    return result;
 }
 
 /* Are all valid RHW values (p[3]) CONSTANT (within a small relative
@@ -1091,13 +1132,31 @@ void bk_quad(const void *p)
     int edge_x = (int)((float)B.rt_w * 0.05f);
     int edge_y = (int)((float)B.rt_h * 0.05f);
     int blit_full = 0;
+    int done_entry = backdrop_done;
     if (B.menu_cover) {
         if ((q->dr.l <= edge_x && q->dr.t <= edge_y &&
              q->dr.r >= B.rt_w - edge_x && q->dr.b >= B.rt_h - edge_y) ||
+            /* PR #11 (Issue 4): backdrop by TEXTURE -- a blit whose source
+             * image is exactly the render-target size (640x480) is a
+             * full-screen menu picture (mainmenu.pic), whatever else was
+             * drawn first. q->w/q->h are the source image dimensions. */
+            (q->w == B.rt_w && q->h == B.rt_h) ||
             (!backdrop_done && (q->dr.r - q->dr.l) >= B.rt_w / 2 &&
              (q->dr.b - q->dr.t) >= B.rt_h / 2)) {
             blit_full = 1;
             backdrop_done = 1;
+        }
+    }
+    /* PR #11 (Issue 4): diagnostic -- log large blits in a menu (first 24
+     * per launch) so the next logcat names the backdrop blit. Grep
+     * logcat for "backdrop?". */
+    if (B.menu_cover && (q->dr.r - q->dr.l) >= B.rt_w / 2 &&
+        (q->dr.b - q->dr.t) >= B.rt_h / 2) {
+        static int blit_diag_logged;
+        if (blit_diag_logged < 24) {
+            blit_diag_logged++;
+            rt_log("igi: backdrop? blit rect=(%d,%d)-(%d,%d) imgsize=%dx%d done=%d -> %d\n",
+                   q->dr.l, q->dr.t, q->dr.r, q->dr.b, q->w, q->h, done_entry, blit_full);
         }
     }
     if (!B.menu_cover) {
@@ -1623,40 +1682,69 @@ static int draw_is_viewmodel(const DrawCmd *d, const float *wv)
     if (tz >= 0.05f && tz <= 1.0f && ty >= -0.6f && ty <= 0.05f &&
         tx >= -0.5f && tx <= 0.5f)
         return 1;
-    /* (c) VBO draw, wider origin box (PR #10). A skinned mesh (the
-     * viewmodel) is rendered from the shared dynamic vertex buffer, so
-     * test (b) can never see its vertices (A.pos is a buffer offset, not
-     * a CPU pointer on Android). If the skin output is world-space the
-     * origin is the weapon's position rather than a camera-relative one
-     * and may sit just outside test (a)'s narrow box. This wider box is
-     * a first approximation -- the vm-origin log above records the real
-     * cluster, from which the bounds are to be refined. It still excludes
-     * guards (origin at the feet, ~1.6 below the camera) and distant
-     * geometry. Applies to VBO draws only; client-memory draws use (b). */
-    if (d->A.vbo != 0 && tz >= -0.1f && tz <= 1.5f && ty >= -0.9f && ty <= 0.2f &&
-        tx >= -0.8f && tx <= 0.8f)
-        return 1;
+    /* PR #11 (Issue 3): test (c) (VBO-only, wider origin box) is RETIRED
+     * -- it never fires. Ray's log proves every gameplay draw has
+     * vbo == 0 (the ~150-line vm-origin burst), so a VBO-only test is
+     * dead code; the PR #10 premise that the viewmodel is a VBO draw
+     * from the shared dynamic vertex buffer is contradicted by the log.
+     * Removed rather than kept harmless, so no future reader trusts it. */
     /* (b) vertex sample, small meshes only. (nv == 0 would underflow the
      * (nv - 1) index math below, so it returns here.) PR #10: the cap is
      * the engine's 4000, not 1500 -- a weapon + arms skinned mesh can
-     * exceed 1500 vertices; the sample cost is bounded (5 vertices). */
+     * exceed 1500 vertices; the sample cost is bounded (5 vertices).
+     * PR #11: the 5 sampled vertices are computed once and used for BOTH
+     * the tight-box test (b) and the looser-box candidate probe below,
+     * so the probe costs no extra sampling. Do NOT widen (b)'s box here
+     * -- the looser-box dump identifies the viewmodel's texture(s) first,
+     * and the next round gates on texture. */
     if (d->nv == 0 || d->nv > 4000 || !d->A.pos || d->L.pos_size != 3 || d->A.vbo != 0)
         return 0;
     int stride = d->A.stride > 0 ? d->A.stride : (int)(3 * sizeof(float));
     const char *base = (const char *)d->A.pos;
     static const uint32_t frac[5] = { 0, 1, 2, 3, 4 };   /* 0, 1/4, 1/2, 3/4, end */
+    float sv[5][3];
     for (int k = 0; k < 5; k++) {
         uint32_t i = (uint32_t)((uint64_t)(d->nv - 1) * frac[k] / 4);
         const float *p = (const float *)(base + (size_t)i * (size_t)stride);
         /* Row-vector transform by the modelview: v' = v * wv. */
-        float vx = p[0] * wv[0] + p[1] * wv[4] + p[2] * wv[8] + wv[12];
-        float vy = p[0] * wv[1] + p[1] * wv[5] + p[2] * wv[9] + wv[13];
-        float vz = p[0] * wv[2] + p[1] * wv[6] + p[2] * wv[10] + wv[14];
+        sv[k][0] = p[0] * wv[0] + p[1] * wv[4] + p[2] * wv[8] + wv[12];
+        sv[k][1] = p[0] * wv[1] + p[1] * wv[5] + p[2] * wv[9] + wv[13];
+        sv[k][2] = p[0] * wv[2] + p[1] * wv[6] + p[2] * wv[10] + wv[14];
+    }
+    int tight = 1, loose = 1;
+    for (int k = 0; k < 5; k++) {
+        float vx = sv[k][0], vy = sv[k][1], vz = sv[k][2];
         if (vz < -0.3f || vz > 1.5f || vy < -0.9f || vy > 0.3f ||
             vx < -0.8f || vx > 0.8f)
-            return 0;
+            tight = 0;
+        if (vz < -0.5f || vz > 2.5f || vy < -1.2f || vy > 0.6f ||
+            vx < -1.2f || vx > 1.2f)
+            loose = 0;
     }
-    return 1;
+    /* PR #11 (Issue 3): vm-candidate probe -- a draw whose sampled
+     * vertices all fall in the LOOSER near-camera box is a viewmodel
+     * candidate (the real weapon + arms mesh is larger than test (b)'s
+     * tight box, so (b) misses it). Log each DISTINCT texture once per
+     * launch (up to 32), so the next logcat shows the viewmodel's
+     * texture id(s) -- the ones present in every frame while the weapon
+     * is visible -- and the next round gates the widening on texture
+     * instead of on vertex positions. Grep logcat for "vm-candidate". */
+    if (loose) {
+        static uint32_t vm_cand_tex[32];
+        static int vm_cand_n;
+        uint32_t tex = d->stage[0].tex;
+        int seen = 0;
+        for (int i = 0; i < vm_cand_n; i++)
+            if (vm_cand_tex[i] == tex) {
+                seen = 1;
+                break;
+            }
+        if (!seen && vm_cand_n < 32) {
+            vm_cand_tex[vm_cand_n++] = tex;
+            rt_log("igi: vm-candidate tex=%u nv=%u\n", tex, d->nv);
+        }
+    }
+    return tight;
 }
 
 static void apply_transforms(const DrawCmd *d)
@@ -1721,14 +1809,18 @@ static void apply_transforms(const DrawCmd *d)
      * is removed -- it patched the position for what was actually an FOV
      * cause.) */
     int is_viewmodel = draw_is_viewmodel(d, wv);
-    /* PR #10 (Issue 3b): log once when the gate fires, so the next logcat
-     * proves the viewmodel was detected and kept at native FOV. If this
-     * line never appears during gameplay, detection is confirmed dead and
-     * the widening below must be revisited (see the vm-origin log). */
+    /* PR #11 (Issue 3): log the FIRST 32 gated draws per launch (not just
+     * the first one), so the next logcat shows how many distinct draws
+     * are gated per frame and their textures. The PR #10 once-only log
+     * proved the gate fires but hid that it fires once in ~57 s -- the
+     * regular viewmodel matches no test. If only one small draw per
+     * frame is gated while the weapon is visibly wrong, the viewmodel
+     * is multi-draw and only one part matches. Grep logcat for
+     * "viewmodel draw kept at native FOV". */
     if (is_viewmodel) {
         static int vm_logged;
-        if (!vm_logged) {
-            vm_logged = 1;
+        if (vm_logged < 32) {
+            vm_logged++;
             rt_log("igi: viewmodel draw kept at native FOV (nv=%u pos_size=%d vbo=%u tex=%u origin=(%.3f, %.3f, %.3f))\n",
                    d->nv, d->L.pos_size, d->A.vbo, d->stage[0].tex, wv[12], wv[13], wv[14]);
         }

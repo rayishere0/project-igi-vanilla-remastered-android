@@ -1121,14 +1121,19 @@ static void rename_title_texts(Ctxp *x, Node *n)
  * follow-up once the actual frame rect is known. The main-menu green box
  * is NOT widened (Ray's hard requirement); this runs for the pause menu
  * (is_main == 0) only. Frame args: X is args[4], W is args[6]
- * (menuframe: -1, "MenuFrame", name, "", X, Y, W, H, ...). */
-static void widen_pause_frame(Ctxp *x, Node *frame)
+ * (menuframe: -1, "MenuFrame", name, "", X, Y, W, H, ...).
+ * PR #11 (Issue 2): returns 1 if the frame was widened, 0 if it was
+ * already wide / at the edge (nothing to gain). Logs the change so the
+ * next logcat proves the widening ran -- the PR #10 build never ran it
+ * (see patch_file's done_already), and the log had no "menu patch:"
+ * line at all. */
+static int widen_pause_frame(Ctxp *x, Node *frame)
 {
     if (!frame || frame->nargs < 7)
-        return;
+        return 0;
     Node *xa = frame->args[4], *wa = frame->args[6];
     if (!xa || xa->kind != N_INT || !wa || wa->kind != N_INT)
-        return;
+        return 0;
     int64_t old_x = xa->ival, old_w = wa->ival;
     int64_t new_x = old_x - 35;
     int64_t new_w = old_w + 70;
@@ -1139,12 +1144,14 @@ static void widen_pause_frame(Ctxp *x, Node *frame)
     if (new_x + new_w > 640)
         new_w = 640 - new_x;
     if (new_w <= old_w)
-        return;   /* already at the edge; nothing to gain */
+        return 0;   /* already at the edge; nothing to gain */
     Node *nx = int_(x, new_x), *nw = int_(x, new_w);
     if (!nx || !nw)
-        return;
+        return 0;
     frame->args[4] = nx;
     frame->args[6] = nw;
+    rt_log("menu patch: ingamemenu.qvm: pause frame %d -> %d", (int)old_w, (int)new_w);
+    return 1;
 }
 
 /* Patch a parsed script. is_main selects the main-menu vs pause-menu wording.
@@ -1284,6 +1291,34 @@ static void patch_file(const char *name, int is_main)
                            script_has_menutext_key(&s0, "Customize") &&
                            (is_main || script_has_menutext_key(&s0, "Customise Controls")) &&
                            !script_has_menutext_key(&s0, "Vita_Rear");
+        if (done_already && !is_main) {
+            /* PR #11 (Issue 2): the file is already patched, but
+             * done_already does NOT check the pause-frame width -- a
+             * PR #9-patched ingamemenu.qvm (which the device already
+             * carries) skips the widening entirely, so
+             * widen_pause_frame() never runs and the pause menu stays
+             * small. Re-apply the widening to the LIVE file when its
+             * rows frame is still at retail width, even though the file
+             * is otherwise done. This writes only the live file (the
+             * .orig backup is the unmodified original and is untouched).
+             * widen_pause_frame() logs the change; if the frame is
+             * already widened it returns 0 and nothing is written. */
+            const Node *opt = script_find_screen(&s0, 900);
+            Node *frame = opt ? rows_frame_of(opt) : NULL;
+            if (frame && widen_pause_frame(&x0, frame)) {
+                uint32_t outlen = 0;
+                uint8_t *out = script_build(&x0, &s0, &outlen);
+                if (!out || x0.failed) {
+                    rt_log("menu patch: %s: widen re-encode failed, left untouched", name);
+                    free(out);
+                } else if (!write_file(path, out, outlen)) {
+                    rt_log("menu patch: %s: cannot write widened menu", name);
+                    free(out);
+                } else {
+                    free(out);
+                }
+            }
+        }
         script_dispose(&s0);
         arena_free(&a0);
         if (done_already) {
