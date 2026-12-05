@@ -18,16 +18,19 @@
 #ifndef VITA_SETTINGS_H
 #define VITA_SETTINGS_H
 
-/* Setting ids, in the order the options screen shows them. */
+/* Setting ids, in the order the options screen shows them. PR #9: the
+ * Rear touchpad, Front touch, Performance overlay and Check for updates
+ * rows are gone from the Customize screen (Vita-only hardware, a debug
+ * overlay, and an unneeded update check), so their settings are removed
+ * too. The kept rows are Aspect, Touch aim, On-screen buttons and Look
+ * sensitivity. (The kept rows currently have no effect on Android -- the
+ * Customize screen edits the Vita store <external>/pc/igi.cfg while Android
+ * reads <external>/igi.cfg. That store mismatch is a separate issue.) */
 typedef enum VitaSetting {
     VS_ASPECT,            /* 0 fill (16:9), 1 keep (4:3) */
     VS_TOUCH_MODE,        /* 0 drag, 1 split */
     VS_ONSCREEN_BUTTONS,  /* 0 off, 1 on */
-    VS_REAR,              /* 0 zoom (2 zones), 1 four zones, 2 off */
-    VS_FRONT_TOUCH,       /* 0 off, 1 on */
     VS_SENSITIVITY,       /* index into the sensitivity steps */
-    VS_OVERLAY,           /* 0 off, 1 on */
-    VS_UPDATE_CHECK,      /* 0 off, 1 on */
     VS_COUNT
 } VitaSetting;
 
@@ -62,11 +65,6 @@ int vita_settings_aspect_keep(void);
 /* Touch aim mode: 0 drag, 1 split (shim/include/pad_input.h PAD_TOUCH_*). */
 int vita_settings_touch_mode(void);
 int vita_settings_onscreen_buttons(void);   /* 1 draw the on-screen buttons */
-int vita_settings_front_touch(void);         /* 1 front panel on */
-int vita_settings_rear_touch(void);          /* 1 rear panel on */
-int vita_settings_rear_zones(void);          /* 2 or 4 */
 float vita_settings_stick_sensitivity(void); /* right-stick multiplier */
-int vita_settings_overlay(void);             /* 1 show the performance overlay */
-int vita_settings_update_check(void);        /* 1 check for updates at start-up */
 
 #endif

@@ -143,7 +143,10 @@ typedef struct OnscreenButton {
     uint8_t icon;       /* Android icon (AND_ICON_*), 0 = none */
     uint8_t pill;       /* Android: draw a thin outline around the text rect ("Skip") */
     uint8_t ring;       /* Android: draw the thin circle outline around the icon (0 = bare icon: hamburger, stance, joystick) */
-    char text[8];       /* Android text label ("Map", "Skip"), "" = none */
+    char text[32];      /* Android text label ("Map", "Skip"), "" = none.
+                         * Sized for the customise-mode hint ("Drag to move.
+                         * Hold to resize", 29 chars); bk_buttons draws any
+                         * length via strlen. */
     float kx, ky;       /* Android joystick knob offset from the button centre, px */
 } OnscreenButton;
 typedef struct ButtonsCmd {

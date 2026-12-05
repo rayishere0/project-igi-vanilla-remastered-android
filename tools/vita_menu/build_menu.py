@@ -48,15 +48,14 @@ FIRST_WIDGET = 981  # first real widget id (each row uses one)
 # One row per setting, in screen order. kind: "toggle" or "list". `key` is the
 # row-title text key (LOCAL:<lang>/Vita_<key>); `fn` names the Vita_* script
 # functions (runtime/src/vita_menu.c). The English title is the fallback text.
+# PR #9: only Aspect, Touch aim, On-screen buttons and Look sensitivity
+# remain (Rear touchpad, Front touch, Performance overlay and Check for
+# updates are removed).
 ROWS = [
     ("list",   "Aspect",       "Aspect",       "Aspect ratio"),
     ("list",   "TouchAim",     "TouchAim",     "Touch aim"),
     ("toggle", "Buttons",      "Buttons",      "On-screen buttons"),
-    ("list",   "Rear",         "Rear",         "Rear touchpad"),
-    ("toggle", "FrontTouch",   "FrontTouch",   "Front touch"),
     ("list",   "Sensitivity",  "Sensitivity",  "Look sensitivity"),
-    ("toggle", "Overlay",      "Overlay",      "Performance overlay"),
-    ("toggle", "UpdateCheck",  "UpdateCheck",  "Check for updates"),
 ]
 
 # Row-title translations (cp1252). English is the key's fallback; other
@@ -65,11 +64,7 @@ TITLES = {
     "Aspect":      {"english": "Aspect ratio",        "portuguese": "Propor\xe7\xe3o"},
     "TouchAim":    {"english": "Touch aim",           "portuguese": "Mira por toque"},
     "Buttons":     {"english": "On-screen buttons",   "portuguese": "Bot\xf5es na tela"},
-    "Rear":        {"english": "Rear touchpad",       "portuguese": "Touch traseiro"},
-    "FrontTouch":  {"english": "Front touch",         "portuguese": "Toque frontal"},
     "Sensitivity": {"english": "Look sensitivity",    "portuguese": "Sensib. da mira"},
-    "Overlay":     {"english": "Performance overlay", "portuguese": "Painel de desemp."},
-    "UpdateCheck": {"english": "Check for updates",   "portuguese": "Buscar atualiz."},
 }
 # The screen's own title.
 SCREEN_TITLE = {"english": "Customize", "portuguese": "Personalizar"}

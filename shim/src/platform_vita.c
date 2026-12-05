@@ -492,13 +492,16 @@ static const VitaButton onscreen_layout[] = {
 
 /* Pull the touch/aim settings from the central store (vita_settings.c), which
  * owns igi.cfg. Called at start-up and again whenever the in-game options
- * screen changes one, so a change applies without a relaunch. */
+ * screen changes one, so a change applies without a relaunch. PR #9: the
+ * Front touch / Rear touchpad settings are gone (their Customize rows were
+ * removed); the Vita panels now always use their old defaults -- front on,
+ * rear on with 2 zones (zoom). */
 void platform_vita_apply_settings(void)
 {
     vita_settings_init();
-    front_touch_on = vita_settings_front_touch();
-    rear_touch_on = vita_settings_rear_touch();
-    rear_zones = vita_settings_rear_zones();
+    front_touch_on = 1;
+    rear_touch_on = 1;
+    rear_zones = 2;
     aspect_keep = vita_settings_aspect_keep();
     stick_sensitivity = vita_settings_stick_sensitivity();
     touch_mode = vita_settings_touch_mode();

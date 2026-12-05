@@ -29,9 +29,18 @@ extern uint64_t win32_perf_counter(void);   /* microseconds (the game's clock: s
 
 static FrameParams B;
 
+/* PR #9: the menu backdrop is the FIRST large textured draw in a frame.
+ * backdrop_done tracks whether a backdrop has been drawn yet this frame,
+ * so a later large draw (the green UI panel) is not mistaken for one.
+ * Reset on a full clear (start of a frame) and when a menu opens. */
+static int backdrop_done;
+
 void bk_params(const void *p)
 {
-    B = *(const FrameParams *)p;
+    const FrameParams *f = (const FrameParams *)p;
+    if (f->menu_cover && !B.menu_cover)
+        backdrop_done = 0;   /* menu just opened: a new backdrop may be drawn */
+    B = *f;
 }
 
 /* The game image's placement inside the drawable (see render_backend.h). */
@@ -649,42 +658,48 @@ static int draw_is_full_target(const DrawCmd *d)
     float edge_x = (float)B.rt_w * 0.05f;
     float edge_y = (float)B.rt_h * 0.05f;
     if (min_x <= edge_x && max_x >= (float)B.rt_w - edge_x && min_y <= edge_y &&
-        max_y >= (float)B.rt_h - edge_y)
+        max_y >= (float)B.rt_h - edge_y) {
+        backdrop_done = 1;
         return 1;
-    /* PR #8: the main-menu backdrop does NOT span the target to within 5%
-     * (it is inset, tiled, or drawn as a sub-rect), so the edge test above
-     * never fires for it -- that is why the black bars survived PR #7,
-     * which only widened the tolerance. A backdrop is a LARGE draw, not
-     * an edge-exact one: when the menu cover is on, a pre-transformed 2D
-     * draw that covers at least half the render target in BOTH dimensions
-     * is the backdrop (or the pause menu's full-screen dim fill) and goes
-     * full-screen. UI panels are well under half the target wide
-     * (main-menu panel ~39%, pause panel ~44%), so they stay in the
-     * centred rect. This is a size rule, not a wider tolerance. Gated on
-     * menu_cover so gameplay HUD is untouched. */
-    if (B.menu_cover && (max_x - min_x) >= (float)B.rt_w * 0.5f &&
-        (max_y - min_y) >= (float)B.rt_h * 0.5f)
+    }
+    /* PR #9: the backdrop is the FIRST large TEXTURED draw in a frame
+     * (draw order + texture, not size alone). The green UI panel is also
+     * large, so a size rule alone stretches it (PR #8). A backdrop is a
+     * scenery image (textured) drawn first; the panel is drawn later, on
+     * top, and stays in the centred rect. When a backdrop is found,
+     * backdrop_done is set so later large draws are not backdrops. */
+    if (B.menu_cover && !backdrop_done && d->stage[0].tex != 0 &&
+        (max_x - min_x) >= (float)B.rt_w * 0.5f &&
+        (max_y - min_y) >= (float)B.rt_h * 0.5f) {
+        backdrop_done = 1;
         return 1;
+    }
     return 0;
 }
 
-/* Are all valid RHW values (p[3]) constant and ~1.0? TL 2D draws use RHW
- * 1.0 (w = 1, screen-space vertices); world geometry has RHW = 1/z, which
- * varies across the mesh or sits far from 1.0. */
-static int draw_rhw_is_one(const DrawCmd *d)
+/* Are all valid RHW values (p[3]) CONSTANT (within a small relative
+ * tolerance of each other)? A flat 2D panel (menu/HUD) has constant RHW
+ * -- whatever its value. The pause menu's RHW is constant but NOT ~1.0,
+ * which is why PR #8's RHW-is-one test (constant AND ~1.0) failed to
+ * catch it. World geometry has RHW = 1/z, which varies across the mesh.
+ * (PR #9: constant RHW = flat 2D, varying RHW = 3D world.) */
+static int draw_rhw_is_constant(const DrawCmd *d)
 {
     if (!d->A.pos || d->nv < 3)
         return 0;
     int stride = d->A.stride > 0 ? d->A.stride : (int)(4 * sizeof(float));
     const char *base = (const char *)d->A.pos;
+    float first_rhw = 0.0f;
     unsigned valid = 0;
     for (uint32_t i = 0; i < d->nv; i++) {
         const float *p = (const float *)(base + (size_t)i * (size_t)stride);
         float rhw = p[3];
         if (!isfinite(rhw) || rhw <= 0.0f)
             continue;
-        if (fabsf(rhw - 1.0f) > 0.01f)
-            return 0;
+        if (valid == 0)
+            first_rhw = rhw;
+        else if (fabsf(rhw - first_rhw) > 0.01f * fmaxf(fabsf(first_rhw), 1e-4f))
+            return 0;   /* varies -> not constant */
         valid++;
     }
     return valid >= 3;
@@ -714,18 +729,17 @@ static int draw_is_perspective_projected(const DrawCmd *d)
      * The game draws TL (pre-transformed) vertices without switching to
      * ortho, so a menu drawn over the 3D world (the in-game pause menu)
      * records a perspective matrix even though its vertices are screen
-     * space. TL 2D draws use RHW ~ 1.0 (w = 1); world geometry has RHW
-     * = 1/z, which varies across the mesh or sits far from 1.0. So a
-     * perspective-matrix draw whose RHW is constant and ~1.0 is 2D, not
-     * world. (PR #8: without this the pause menu is misclassified as
-     * world and drawn stretched in the full framebuffer, and its taps
-     * miss because to_game maps through the centred rect.) Edge case: a
-     * flat world surface at exactly z = 1.0 from the camera would also
-     * read RHW ~ 1.0 and be drawn in the centred rect for that frame --
-     * transient and rare, versus the pause menu being permanently
-     * stretched. */
+     * space. A flat 2D panel has CONSTANT RHW (whatever its value); world
+     * geometry has RHW = 1/z, which varies across the mesh. So a
+     * perspective-matrix draw whose RHW is constant is 2D, not world.
+     * (PR #9: PR #8 tested constant AND ~1.0, but the pause menu's RHW
+     * is constant and NOT ~1.0, so it was still misclassified as world
+     * and drawn stretched. Edge case: a flat world surface at a fixed
+     * depth also has constant RHW and would be drawn in the centred rect
+     * for that frame -- transient and rare, versus the pause menu being
+     * permanently stretched.) */
     if (fabsf(d->proj[11] - 1.0f) < 0.001f && fabsf(d->proj[15]) < 0.001f) {
-        if (draw_rhw_is_one(d))
+        if (draw_rhw_is_constant(d))
             return 0;
         return 1;
     }
@@ -734,8 +748,7 @@ static int draw_is_perspective_projected(const DrawCmd *d)
         return 0;
     /* Degenerate projection (identity / unset): fall back to RHW variation,
      * with a RELATIVE tolerance so distant geometry (small RHW) still counts.
-     * A constant RHW far from 1.0 is a flat world surface at fixed depth,
-     * not a 2D widget (2D uses RHW ~ 1.0). */
+     * Constant RHW = a flat 2D panel (menu/HUD), varying RHW = world. */
     int stride = d->A.stride > 0 ? d->A.stride : (int)(4 * sizeof(float));
     const char *base = (const char *)d->A.pos;
     float first_rhw = 0.0f;
@@ -752,8 +765,6 @@ static int draw_is_perspective_projected(const DrawCmd *d)
         valid++;
     }
     if (valid >= 3 && varied * 2u >= valid)
-        return 1;
-    if (valid >= 3 && fabsf(first_rhw - 1.0f) > 0.01f)
         return 1;
     return 0;
 }
@@ -827,6 +838,15 @@ static void load_screen_ortho_mode(int texel_snap, int full, int perspective_pro
 void bk_clear(const void *p)
 {
     const ClearCmd *c = p;
+    /* PR #9: a full-target clear starts a new frame -- a new backdrop may
+     * be drawn. (The size rule in draw_is_full_target / bk_quad only
+     * treats the FIRST large textured draw as the backdrop.) */
+    for (uint32_t i = 0; i < c->n; i++) {
+        if (c->r[i].full) {
+            backdrop_done = 0;
+            break;
+        }
+    }
     if (c->mask & GL_COLOR_BUFFER_BIT) {
         glClearColor(c->color[0], c->color[1], c->color[2], c->color[3]);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -900,22 +920,26 @@ void bk_quad(const void *p)
         glDisable(GL_ALPHA_TEST);
     }
     glDisable(GL_BLEND);
-    /* A blit that covers the whole render target is a backdrop (menu
-     * scenery): stretch it to fill the screen, as for a full-target 2D
-     * draw above. Any other blit is a UI element and keeps the centred
-     * aspect-preserving rect. Same 5% tolerance as draw_is_full_target:
-     * a backdrop blit drawn slightly inset still counts as full-screen.
-     * PR #8: same size rule as draw_is_full_target -- a backdrop blit
-     * that is large (>= 50% of the target in both dimensions) but not
-     * edge-exact also goes full-screen, because the main-menu backdrop
-     * does not span the target to within 5% (PR #7's tolerance did not
-     * catch it). Gated on menu_cover so gameplay blits are untouched. */
+    /* PR #9: a blit is a backdrop (full-screen) ONLY when a menu is open
+     * (B.menu_cover) AND it is the backdrop by the Issue-1 rule
+     * (edge-exact, or large + first this frame). During gameplay
+     * (menu_cover == 0) a blit is NEVER a backdrop -- the crosshair/HUD
+     * blits must use the centred aspect-preserving rect, not the full
+     * framebuffer, or they stretch ~1.67x (Issue 6). A blit is always
+     * textured, so only the order test matters here. When a blit is a
+     * backdrop, backdrop_done is set so later large draws are not. */
     int edge_x = (int)((float)B.rt_w * 0.05f);
     int edge_y = (int)((float)B.rt_h * 0.05f);
-    int blit_full = (q->dr.l <= edge_x && q->dr.t <= edge_y &&
-                     q->dr.r >= B.rt_w - edge_x && q->dr.b >= B.rt_h - edge_y) ||
-                    (B.menu_cover && (q->dr.r - q->dr.l) >= B.rt_w / 2 &&
-                     (q->dr.b - q->dr.t) >= B.rt_h / 2);
+    int blit_full = 0;
+    if (B.menu_cover) {
+        if ((q->dr.l <= edge_x && q->dr.t <= edge_y &&
+             q->dr.r >= B.rt_w - edge_x && q->dr.b >= B.rt_h - edge_y) ||
+            (!backdrop_done && (q->dr.r - q->dr.l) >= B.rt_w / 2 &&
+             (q->dr.b - q->dr.t) >= B.rt_h / 2)) {
+            blit_full = 1;
+            backdrop_done = 1;
+        }
+    }
     load_screen_ortho_mode(0, blit_full, 0);
     float m[16];
     ortho_matrix(0, B.rt_w, B.rt_h, 0, -1, 1, m);
@@ -1386,16 +1410,14 @@ static void apply_states_now(const DrawCmd *d)
     }
 }
 
-/* PR #8 viewmodel offset. Jones's first-person weapon + arms sit too far
- * forward / too high, so the shoulder clips into the screen. The viewmodel
- * transform lives in the recompiled game code (generated at build time,
- * not in this repo), so the offset is applied here, in the modelview, for
- * draws that ARE the viewmodel. The modelview is a row-major D3D matrix:
- * wv[12..14] is the mesh origin in view space (x right, y up, z forward,
- * camera looks down +z). "Back" is +z (away from the camera), "down" is
- * -y. The offset is applied to a COPY so the cached wv (reused by
- * consecutive draws with the same world/view) is never corrupted. Tune
- * VM_BACK / VM_DOWN by eye on device.
+/* PR #9: the first-person viewmodel (weapon + arms) is a camera-attached
+ * 3D draw. Widening its horizontal FOV like the world (PR #4) makes it
+ * render too large/wide, distorting the Glock's texture and pushing the
+ * shoulder into view. So the viewmodel keeps the game's native
+ * projection (the FOV widening in apply_transforms is gated on NOT being
+ * a viewmodel); the world keeps the widened 16:9 FOV. The modelview is a
+ * row-major D3D matrix: wv[12..14] is the mesh origin in view space
+ * (x right, y up, z forward, camera looks down +z).
  *
  * Detection: a viewmodel draw is a 3D mesh (not pre-transformed) drawn in
  * gameplay whose geometry sits very close to the camera, low and centred.
@@ -1407,8 +1429,6 @@ static void apply_states_now(const DrawCmd *d)
  * requires ALL of them close to the camera, and the mesh small, so a
  * wall/floor the player stands against (large, or only partly close)
  * does not count. */
-#define VM_BACK 0.30f
-#define VM_DOWN 0.10f
 static int draw_is_viewmodel(const DrawCmd *d, const float *wv)
 {
     if (B.menu_cover)
@@ -1472,6 +1492,24 @@ static void apply_transforms(const DrawCmd *d)
         to_fb(d->vp_x, d->vp_y, d->vp_w, d->vp_h, &x, &y, &w, &h);
     }
     c_viewport(x, y, w, h);
+    /* Consecutive draws often differ in texture only: the product is kept with its factors.
+     * (Computed here, before the projection: the viewmodel test below needs
+     * the modelview before the FOV widening.) */
+    static float last_w[16], last_v[16], wv[16];
+    static int wv_valid;
+    if (!wv_valid || !mat_equal(last_w, d->world) || !mat_equal(last_v, d->view)) {
+        mat_copy(last_w, d->world);
+        mat_copy(last_v, d->view);
+        mat_mul(d->world, d->view, wv);
+        wv_valid = 1;
+    }
+    /* PR #9: the first-person viewmodel keeps the game's native projection
+     * (no FOV widening). Widening a camera-attached weapon like the world
+     * makes it render too large/wide, distorting the Glock's texture and
+     * pushing the shoulder into view. (PR #8's viewmodel position offset
+     * is removed -- it patched the position for what was actually an FOV
+     * cause.) */
+    int is_viewmodel = draw_is_viewmodel(d, wv);
     /* D3D clip-space z is [0, w]; GL wants [-w, w]: z' = 2z - w. */
     float p[16];
     mat_copy(p, d->proj);
@@ -1484,11 +1522,12 @@ static void apply_transforms(const DrawCmd *d)
      * people do not look fat. Only perspective projections are widened
      * (M[2][3]==1, M[3][3]==0); orthographic projections (menus, HUD)
      * are left alone. With a 4:3 viewport (aspect=keep pillarbox) the
-     * factor is 1, so nothing changes there. */
+     * factor is 1, so nothing changes there. The viewmodel is NOT widened
+     * (see above) -- it keeps the game's native FOV. */
     if (B.vp_w > 0 && B.vp_h > 0 && B.rt_w > 0 && B.rt_h > 0) {
         float rt_aspect = (float)B.rt_w / (float)B.rt_h;
         float vp_aspect = B.menu_cover ? (float)B.fb_w / (float)B.fb_h : (float)B.vp_w / (float)B.vp_h;
-        if (vp_aspect > rt_aspect && fabsf(d->proj[11] - 1.0f) < 0.001f &&
+        if (!is_viewmodel && vp_aspect > rt_aspect && fabsf(d->proj[11] - 1.0f) < 0.001f &&
             fabsf(d->proj[15]) < 0.001f && d->proj[0] != 0.0f)
             p[0] = d->proj[0] * (rt_aspect / vp_aspect);
     }
@@ -1501,33 +1540,8 @@ static void apply_transforms(const DrawCmd *d)
         for (int r = 0; r < 4; r++)
             p[r * 4 + 2] = 2.0f * d->proj[r * 4 + 2] - d->proj[r * 4 + 3];
     c_load_matrix(GL_PROJECTION, p);
-    /* Consecutive draws often differ in texture only: the product is kept with its factors. */
-    static float last_w[16], last_v[16], wv[16];
-    static int wv_valid;
-    if (!wv_valid || !mat_equal(last_w, d->world) || !mat_equal(last_v, d->view)) {
-        mat_copy(last_w, d->world);
-        mat_copy(last_v, d->view);
-        mat_mul(d->world, d->view, wv);
-        wv_valid = 1;
-    }
-    /* PR #8: move the first-person viewmodel (weapon + arms) back and down
-     * so Jones's shoulder stops clipping into the screen. Applied to a
-     * COPY -- the cached wv above must stay pristine for the next draw. */
-    if (draw_is_viewmodel(d, wv)) {
-        float mvm[16];
-        mat_copy(mvm, wv);
-        mvm[14] += VM_BACK;   /* back, away from the camera (+z = forward) */
-        mvm[13] -= VM_DOWN;   /* down */
-        c_load_matrix(GL_MODELVIEW, mvm);
-        static int vm_logged;
-        if (!vm_logged) {
-            vm_logged = 1;
-            rt_log("igi: viewmodel offset applied (origin %.2f %.2f %.2f, back %.2f down %.2f)\n",
-                   wv[12], wv[13], wv[14], VM_BACK, VM_DOWN);
-        }
-    } else {
-        c_load_matrix(GL_MODELVIEW, wv);
-    }
+    /* The modelview is always the pristine wv (no viewmodel offset). */
+    c_load_matrix(GL_MODELVIEW, wv);
 }
 
 static GLenum gl_prim(int prim)

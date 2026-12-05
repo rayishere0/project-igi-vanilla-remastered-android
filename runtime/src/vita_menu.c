@@ -74,11 +74,7 @@ static const Row rows[] = {
     { VS_ASPECT,           ROW_LIST,   "Vita_GetAspect",      "Vita_SetAspect",      "Vita_FillAspect",      "Vita_Aspect" },
     { VS_TOUCH_MODE,       ROW_LIST,   "Vita_GetTouchAim",    "Vita_SetTouchAim",    "Vita_FillTouchAim",    "Vita_TouchAim" },
     { VS_ONSCREEN_BUTTONS, ROW_TOGGLE, "Vita_GetButtons",     "Vita_SetButtons",     NULL,                   "Vita_Buttons" },
-    { VS_REAR,             ROW_LIST,   "Vita_GetRear",        "Vita_SetRear",        "Vita_FillRear",        "Vita_Rear" },
-    { VS_FRONT_TOUCH,      ROW_TOGGLE, "Vita_GetFrontTouch",  "Vita_SetFrontTouch",  NULL,                   "Vita_FrontTouch" },
     { VS_SENSITIVITY,      ROW_LIST,   "Vita_GetSensitivity", "Vita_SetSensitivity", "Vita_FillSensitivity", "Vita_Sensitivity" },
-    { VS_OVERLAY,          ROW_TOGGLE, "Vita_GetOverlay",     "Vita_SetOverlay",     NULL,                   "Vita_Overlay" },
-    { VS_UPDATE_CHECK,     ROW_TOGGLE, "Vita_GetUpdateCheck", "Vita_SetUpdateCheck", NULL,                   "Vita_UpdateCheck" },
 };
 #define N_ROWS (int)(sizeof(rows) / sizeof(rows[0]))
 
@@ -98,6 +94,9 @@ static const struct {
      * "Vita" / "Vita Settings" keys stay so a menu file patched by an
      * earlier build still resolves its labels instead of going blank. */
     { "Customize",     { "Customize",     "Personalizar" } },
+    /* The pause menu's "Customise Controls" entry (PR #9): its label is
+     * also a port text, not in menusystem.res, so it resolves here. */
+    { "Customise Controls", { "Customise Controls", "Personalizar Controles" } },
 };
 #define N_FIXED_TITLES (int)(sizeof(fixed_titles) / sizeof(fixed_titles[0]))
 

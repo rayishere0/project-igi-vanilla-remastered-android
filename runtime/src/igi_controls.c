@@ -469,7 +469,10 @@ static void ensure_pad_bindings(void)
     for (uint32_t p = 0; p < MAX_PLAYERS; p++) {
         uint32_t table = PLAYER_BINDINGS + p * PLAYER_STRIDE, count_at = PLAYER_COUNT + p * PLAYER_STRIDE;
         uint32_t count = RD32(count_at);
-        if (count == 0u || count > MAX_BINDINGS)
+        /* PR #9: do NOT skip an empty table (count == 0) -- an empty table
+         * still needs the pad entries added (they would be the first
+         * entries). Only skip a table that is already over the bound. */
+        if (count > MAX_BINDINGS)
             continue;
         uint32_t before = count;
         for (unsigned a = 0; a < sizeof(pad_defaults) / sizeof(pad_defaults[0]); a++) {
