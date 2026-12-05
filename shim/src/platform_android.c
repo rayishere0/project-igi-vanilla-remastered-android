@@ -270,7 +270,13 @@ void platform_shutdown(void)
 
 void platform_show_cursor(int show)
 {
-    SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE);
+    /* PR #10 (Issue 2): the cursor is removed entirely on Android -- the
+     * game may still ask to show it (its ShowCursor count), but the SDL
+     * cursor is never enabled. The game's own cursor sprite is suppressed
+     * in the render backend (rect_is_cursor_sprite); its POSITION is
+     * still tracked for hit-testing and the D-pad highlight. */
+    (void)show;
+    SDL_ShowCursor(SDL_DISABLE);
 }
 
 static int mouse_capture_wanted;
@@ -379,6 +385,8 @@ static void mouse_motion(int32_t mx, int32_t my)
 
 #define AND_UI_CUTSCENE 16u   /* igi_ui_state() while an in-engine cutscene plays */
 #define DIK_ESCAPE 0x01u      /* DirectInput code for Escape (pad_input.c) */
+#define DIK_LEFT 0xCBu       /* DirectInput code for Left Arrow (pad_input.c; PR #10 Issue 5) */
+#define DIK_RIGHT 0xCDu      /* DirectInput code for Right Arrow (pad_input.c; PR #10 Issue 5) */
 
 enum AndroidButtonId {
     AB_MENU, AB_MAP, AB_STICK, AB_GOGGLES, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP, AB_RELOAD, AB_USE, AB_WEAPON,
@@ -1095,17 +1103,25 @@ static int tap_click;   /* > 0: a tap click is held, released after this many po
 static int menu_active, menu_clicking, menu_last_x, menu_last_y, menu_origin_x, menu_origin_y;
 static int menu_moved, menu_frames;
 static float menu_acc_x, menu_acc_y;
-/* OpenIGI Pointer: the finger IS the pointer. A tap's click is deferred
- * until the cursor has actually arrived on the tapped point (a one-shot
- * snap undershoots -- the menu scales the motion it reads -- and the
- * release click then lands on empty space). menu_click_pending is a tap
- * waiting for the cursor; menu_click_x/y is its point in game coords. */
+/* PR #10 (Issue 2): raw touches. A MENU tap directly activates the widget
+ * under it (menu_tap_activate) and never steers the cursor -- there is no
+ * cursor to steer (it is removed). menu_click_pending / menu_seek_step are
+ * the MAP COMPUTER's only: the computer is a relative trackpad, so a tap
+ * there still converges the cursor on the point and clicks on arrival.
+ * menu_click_x/y is that pending point, in game coords. */
 static int menu_click_pending;
 static int menu_click_x, menu_click_y;
 static int menu_click_wait;
 /* A seek step is posted and the cursor has not yet visibly moved from it. */
 static int menu_seek_posted;
 static int32_t menu_seek_from_x, menu_seek_from_y;
+/* PR #10 (Issue 5): an arrow key pressed by a tap on a value widget
+ * (ListBox/ToggleBox) is held for a couple of polls before release, so
+ * the game's once-per-frame input poll sees it down. A press+release in
+ * one frame would be missed (pad_key is reference-counted and the game
+ * reads g_key_state once per frame). */
+static int arrow_key_held;
+static int arrow_key_frames;
 
 static void front_menu_reset(void)
 {
@@ -1174,8 +1190,20 @@ static int menu_seek_step(int32_t gx, int32_t gy)
  * rows are closer than 64px apart) and injected arrow keys for wide rows.
  * Restored to exact containment: the tap must be inside the widget rect
  * (plus a small 8px margin for finger imprecision -- far too small to reach
- * a neighbouring row). The game's own widget activation handles selector
- * rows correctly, exactly as the D-pad does; no arrow-key injection. */
+ * a neighbouring row).
+ *
+ * PR #10 (Issue 5): a tap on a VALUE widget (ListBox/ToggleBox) sends an
+ * arrow key instead of -7 -- a value widget changes value only on
+ * LEFT/RIGHT arrow keys (proven by the D-pad path), never on -7. Tap in
+ * the LEFT third of the rect (the `<` arrow zone) -> DIK_LEFT; tap in the
+ * RIGHT third or the centre (the `>` arrow zone / the value itself) ->
+ * DIK_RIGHT. One tap = one step. The key is held for 2 polls (released
+ * in front_touch via arrow_key_held) so the game's once-per-frame input
+ * poll sees it down. A plain button (MenuText) keeps -7
+ * (igi_menu_activate_widget()). Dialog buttons (Sim/Nao, OK/Cancelar)
+ * ignore -7 and only respond to a real mouse click -- if one does not
+ * respond to -7, that is a separate open item (report the widget's class
+ * from the "menu widget" log); do NOT invent a click mechanism. */
 static int menu_tap_activate(int32_t gx, int32_t gy)
 {
     const int32_t margin = 8;
@@ -1186,6 +1214,21 @@ static int menu_tap_activate(int32_t gx, int32_t gy)
     for (int i = 0; i < n; i++) {
         if (gx >= v[i].x - margin && gx < v[i].x + v[i].w + margin &&
             gy >= v[i].y - margin && gy < v[i].y + v[i].h + margin) {
+            if (v[i].is_value) {
+                /* Value widget: arrow key by tap zone. Left third ->
+                 * previous value; right third / centre -> next value
+                 * (a ToggleBox flips on either arrow). Release any key
+                 * still held from an earlier tap first, so no key sticks. */
+                uint8_t dik = (gx < v[i].x + v[i].w / 3) ? DIK_LEFT : DIK_RIGHT;
+                if (arrow_key_held) {
+                    pad_key(arrow_key_held, 0);
+                    arrow_key_held = 0;
+                }
+                pad_key(dik, 1);
+                arrow_key_held = dik;
+                arrow_key_frames = 2;
+                return 1;
+            }
             igi_menu_activate_widget(v[i].widget);
             return 1;
         }
@@ -1226,17 +1269,25 @@ static void front_menu_touch(const TouchReport *t, int computer)
                 menu_seek_posted = 0;
                 return;
             }
-            /* Menus use a relative DirectInput cursor, not the finger's
-             * absolute point. Converge the game cursor on the touch point and
-             * click only after the guest reports arrival. */
-            if (menu_seek_step(gx, gy)) {
-                pad_mouse_button(0, 1);
-                tap_click = TAP_CLICK_HOLD;
-            } else {
-                menu_click_pending = 1;
-                menu_click_x = gx;
-                menu_click_y = gy;
-                menu_click_wait = 0;
+            /* PR #10 (Issue 2): raw touches. A menu tap that hit no
+             * widget does NOTHING -- no cursor steering, no deferred
+             * click (the cursor is removed). The seek + deferred-click
+             * below is the MAP COMPUTER's relative-motion path only
+             * (computer == 1); the computer is untouched. */
+            if (computer) {
+                /* The computer uses a relative trackpad cursor, not the
+                 * finger's absolute point. Converge the game cursor on
+                 * the touch point and click only after the guest reports
+                 * arrival. */
+                if (menu_seek_step(gx, gy)) {
+                    pad_mouse_button(0, 1);
+                    tap_click = TAP_CLICK_HOLD;
+                } else {
+                    menu_click_pending = 1;
+                    menu_click_x = gx;
+                    menu_click_y = gy;
+                    menu_click_wait = 0;
+                }
             }
         }
         touch_skip_release_click = 0;
@@ -1256,23 +1307,18 @@ static void front_menu_touch(const TouchReport *t, int computer)
         menu_seek_posted = 0;     /* ... and any seek step still in flight */
     }
     if (!computer) {
-        /* Menus keep their own cursor and move it only by relative
-         * DirectInput mouse motion (see runtime/src/igi_fixes.c
-         * igi_menu_cursor). OpenIGI Pointer: the finger IS the pointer,
-         * so steer the cursor to the touched point EVERY poll (closed
-         * loop, menu_seek_step) instead of snapping once. The menu scales
-         * the motion it reads, so a single full delta undershoots and the
-         * release click then lands on empty space -- that is why taps did
-         * nothing after PR #4 disabled SDL touch-to-mouse. The half-gap
-         * correction converges in a few polls without oscillating. */
+        /* PR #10 (Issue 2): raw touches -- the finger no longer steers
+         * the cursor (no menu_seek_step every poll). A tap is detected
+         * here (short, still touch: menu_moved/menu_frames) and
+         * activated directly on release via menu_tap_activate(); a drag
+         * does nothing in a menu. The cursor POSITION is still tracked
+         * by the game for hit-testing and the D-pad highlight, but
+         * touch does not move it. */
         menu_frames++;
         int dpx = x - menu_origin_x, dpy = y - menu_origin_y;
         if (dpx < 0) dpx = -dpx;
         if (dpy < 0) dpy = -dpy;
         menu_moved = dpx + dpy;
-        int32_t gx, gy;
-        to_game(x, y, &gx, &gy);
-        menu_seek_step(gx, gy);
         menu_last_x = x;
         menu_last_y = y;
         return;
@@ -1512,6 +1558,13 @@ static void front_touch(void)
     /* Release a held tap click once the game has had polls to see it. */
     if (tap_click && --tap_click == 0)
         pad_mouse_button(0, 0);
+    /* PR #10 (Issue 5): release an arrow key pressed by a tap on a value
+     * widget (ListBox/ToggleBox) after 2 polls, so the game's
+     * once-per-frame input poll sees it down for at least one frame. */
+    if (arrow_key_held && --arrow_key_frames <= 0) {
+        pad_key(arrow_key_held, 0);
+        arrow_key_held = 0;
+    }
     if (!front_touch_on)
         return;
     TouchReport t;
@@ -1601,19 +1654,21 @@ static void front_touch(void)
             /* The same finger-up remains in TouchReport for one poll. Do not
              * activate it again through front_menu_touch's release path. */
             touch_skip_release_click = 1;
-        } else if (!pad_capturing_key()) {
-            menu_click_pending = 1;
-            menu_click_x = gx;
-            menu_click_y = gy;
-            menu_click_wait = 0;
-            menu_seek_posted = 0;
         }
+        /* PR #10 (Issue 2): raw touches -- if the tap hit no widget,
+         * do NOTHING (no cursor steering, no deferred click). The
+         * deferred-click machinery below is the map computer's only
+         * (it sets menu_click_pending); a menu tap on empty space is
+         * inert. */
     }
-    /* A deferred tap click (the finger lifted before the cursor arrived
-     * on the tapped point): keep steering to the tap point and fire the
-     * click once the cursor is on it; give up after a short wait so a
-     * stale tap never clicks later. Only while no finger is down -- a
-     * new touch supersedes it (front_menu_touch clears it). */
+    /* A deferred tap click -- MAP COMPUTER ONLY (PR #10): the computer's
+     * release path sets menu_click_pending when the cursor has not yet
+     * arrived on the tapped point (relative motion). Keep steering to the
+     * tap point and fire the click once the cursor is on it; give up after
+     * a short wait so a stale tap never clicks later. Only while no finger
+     * is down -- a new touch supersedes it (front_menu_touch clears it).
+     * Menu taps never set this (raw touches: direct activation or
+     * nothing). */
     if (menu_click_pending && t.n == 0 && !tap_click) {
         if (menu_seek_step(menu_click_x, menu_click_y)) {
             pad_mouse_button(0, 1);

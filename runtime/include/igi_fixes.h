@@ -37,6 +37,15 @@ typedef struct IgiMenuWidget {
     uint32_t widget;      /* the widget object */
     int index;            /* its index in the window's widget array */
     int32_t x, y, w, h;   /* its screen rectangle */
+    /* PR #10 (Issue 5): is_value is 1 for a value widget (ListBox /
+     * ToggleBox -- a preset selector or an on/off row) and 0 for a plain
+     * button (MenuText). A value widget changes value on LEFT/RIGHT arrow
+     * keys, not on the -7 command; a plain button fires on -7. cls is the
+     * widget object's class/vtable pointer (offset 0x00), recorded so the
+     * class values can be learned from a logcat widget dump and the
+     * classification upgraded from the heuristic to a class check. */
+    int is_value;
+    uint32_t cls;
 } IgiMenuWidget;
 
 /* The current menu window's focusable widgets, in the window's own order (top to

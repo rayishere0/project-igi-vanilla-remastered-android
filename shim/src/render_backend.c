@@ -43,6 +43,21 @@ void bk_params(const void *p)
     B = *f;
 }
 
+/* PR #10 (Issue 4): reset the backdrop flag unconditionally at the start of
+ * EVERY frame. bk_params() only runs when FrameParams change (send_params
+ * returns early once they are stable), so its menu-open reset fired exactly
+ * once and the order rule could never fire again after frame 1 -- the menu
+ * background fell back to the centred 4:3 rect (black bars). Called once
+ * per presented frame from render_begin_frame() (via the render queue, so
+ * it runs on the render thread before the next frame's draws). The resets
+ * in bk_params() and bk_clear() are kept (harmless, and they cover the
+ * menu-open frame before the first bk_begin_frame). */
+void bk_begin_frame(const void *unused)
+{
+    (void)unused;
+    backdrop_done = 0;
+}
+
 /* The game image's placement inside the drawable (see render_backend.h). */
 void render_backend_viewport(int *x, int *y, int *w, int *h)
 {
@@ -739,6 +754,17 @@ static int draw_is_perspective_projected(const DrawCmd *d)
      * for that frame -- transient and rare, versus the pause menu being
      * permanently stretched.) */
     if (fabsf(d->proj[11] - 1.0f) < 0.001f && fabsf(d->proj[15]) < 0.001f) {
+        /* PR #10 (Issue 3a): a perspective-matrix draw during a cutscene
+         * (ui_state 16) or gameplay (ui_state 9) IS world geometry by
+         * definition -- return world WITHOUT consulting RHW constancy. The
+         * constant-RHW test misclassified flat/distant cutscene geometry
+         * (RHW varies <1%) as 2D and routed it to the centred 4:3 rect
+         * while neighbouring world draws used the full framebuffer -- the
+         * PR #7 tearing pattern, reintroduced by PR #9's RHW gate. Only
+         * when a menu screen is open (any other ui_state) may a
+         * constant-RHW perspective draw be the pause menu (2D). */
+        if (B.ui_state == 16 || B.ui_state == 9)
+            return 1;
         if (draw_rhw_is_constant(d))
             return 0;
         return 1;
@@ -767,6 +793,70 @@ static int draw_is_perspective_projected(const DrawCmd *d)
     if (valid >= 3 && varied * 2u >= valid)
         return 1;
     return 0;
+}
+
+/* PR #10 (Issue 2): is this small game-space rect the menu cursor sprite?
+ * The cursor is a small textured quad drawn at the game's cursor position.
+ * When a menu is up on Android, the backend skips it so no cursor is
+ * visible -- the touch path no longer steers it (direct activation) and
+ * the D-pad only needs its POSITION (for the highlight), not the sprite.
+ * Bound: <= 32x32 game px, rect contains the cursor position. The bound
+ * is a first approximation (the cursor's exact size is not proven from
+ * code); if the device test shows the cursor is still visible, the sprite
+ * is larger than 32 px or not at the cursor position -- log the small
+ * draws near the cursor for one menu frame to identify it. If a small UI
+ * icon disappears, the bound is too loose -- tighten it to the cursor's
+ * exact size from the log. The menu-up gate uses B.ui_state (a menu
+ * state), not the cursor position, so (0,0) when no menu is up cannot
+ * suppress a draw at the top-left corner. */
+static int rect_is_cursor_sprite(float min_x, float max_x, float min_y, float max_y)
+{
+#if !defined(__ANDROID__)
+    (void)min_x;
+    (void)max_x;
+    (void)min_y;
+    (void)max_y;
+    return 0;
+#else
+    if (B.ui_state == 9 || B.ui_state == 16 || B.ui_state == -1)
+        return 0;   /* gameplay, cutscene, or no UI -- the cursor only exists in menus */
+    if ((max_x - min_x) > 32.0f || (max_y - min_y) > 32.0f)
+        return 0;
+    return B.cursor_x >= min_x && B.cursor_x <= max_x && B.cursor_y >= min_y && B.cursor_y <= max_y;
+#endif
+}
+
+/* Is this pre-transformed draw the menu cursor sprite? The draw's screen
+ * rect is computed from its vertices (like draw_is_full_target). Only
+ * client-memory textured quads are candidates (the cursor is a textured
+ * sprite; a VBO draw cannot be read here and is never the cursor). */
+static int draw_is_cursor_sprite(const DrawCmd *d)
+{
+    if (!d->L.pretransformed || d->A.vbo != 0 || d->L.pos_size != 4 || d->nv == 0 || !d->A.pos)
+        return 0;
+    if (d->stage[0].tex == 0)
+        return 0;
+    float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+    int stride = d->A.stride > 0 ? d->A.stride : (int)(4 * sizeof(float));
+    const char *base = (const char *)d->A.pos;
+    for (uint32_t i = 0; i < d->nv; i++) {
+        const float *p = (const float *)(base + (size_t)i * (size_t)stride);
+        float w = p[3];
+        if (w == 0.0f)
+            continue;
+        float x = p[0] / w, y = p[1] / w;
+        if (x < min_x)
+            min_x = x;
+        if (x > max_x)
+            max_x = x;
+        if (y < min_y)
+            min_y = y;
+        if (y > max_y)
+            max_y = y;
+    }
+    if (min_x > max_x)
+        return 0;
+    return rect_is_cursor_sprite(min_x, max_x, min_y, max_y);
 }
 
 static void load_screen_ortho_mode(int texel_snap, int full, int perspective_projected)
@@ -835,6 +925,70 @@ static void load_screen_ortho_mode(int texel_snap, int full, int perspective_pro
     c_load_matrix(GL_MODELVIEW, identity_matrix);
 }
 
+/* PR #10 (Issue 1): HUD re-anchor. Set the viewport to the full drawable
+ * and an ortho that maps a gameplay HUD draw's CENTRE with the full-screen
+ * factors (cx * fb_w/rt_w, cy * fb_h/rt_h) while the draw itself is
+ * rendered at uniform scale (fb_h/rt_h, e.g. 2.25x on 2400x1080). The
+ * crosshair (game centre 320,240) lands at the exact screen centre;
+ * health (bottom-left) and ammo (bottom-right) land at the screen's
+ * corners. Sprites stay undistorted (uniform size) but use the full
+ * screen width -- the centred 4:3 rect inset them by 480 px on each side,
+ * which is why the HUD looked small after PR #9 stopped stretching it.
+ * The mapping is a single linear ortho per draw: x_screen = s*game_x + b,
+ * where s = fb_h/rt_h and b = cx*(fb_w/rt_w - s). y is unchanged (the
+ * centred rect is already full height). Only for gameplay (menu_cover ==
+ * 0); menu draws keep the centred rect. texel_snap is the same
+ * half-pixel rule as load_screen_ortho_mode (font glyphs use 0).
+ * NOTE: a draw whose centre is the game centre (320) is UNCHANGED by this
+ * mapping (it is already centred) -- full-screen overlays (damage flash,
+ * letterbox) are not moved, only off-centre HUD elements are. */
+static void load_hud_ortho(float cx_game, int texel_snap)
+{
+    float s = (float)B.fb_h / (float)B.rt_h;            /* uniform scale, e.g. 2.25 */
+    float b = cx_game * ((float)B.fb_w / (float)B.rt_w - s);
+    float l = -b / s;
+    float r = l + (float)B.fb_w / s;
+    double off = texel_snap ? 0.0 : 0.5;
+    c_viewport(0, 0, B.fb_w, B.fb_h);
+    float m[16];
+    ortho_matrix(l - off, r - off, (float)B.rt_h - off, -off, 0.0, -1.0, m);
+    if (use_z_remap()) {
+        c_depthrange(0.0f, 1.0f);
+    } else {
+        m[10] = 1.0f;
+        m[14] = 0.0f;
+        d3d_depth_range(0.0f, 1.0f);
+    }
+    c_load_matrix(GL_PROJECTION, m);
+    c_load_matrix(GL_MODELVIEW, identity_matrix);
+}
+
+/* The x-centre of a pre-transformed draw in game coords, or -1 if the
+ * vertices cannot be read (VBO draw, no CPU pointer). Used by the HUD
+ * re-anchor in apply_transforms. */
+static float draw_centre_x(const DrawCmd *d)
+{
+    if (d->A.vbo != 0 || d->L.pos_size != 4 || d->nv == 0 || !d->A.pos)
+        return -1.0f;
+    float min_x = 1e9f, max_x = -1e9f;
+    int stride = d->A.stride > 0 ? d->A.stride : (int)(4 * sizeof(float));
+    const char *base = (const char *)d->A.pos;
+    for (uint32_t i = 0; i < d->nv; i++) {
+        const float *p = (const float *)(base + (size_t)i * (size_t)stride);
+        float w = p[3];
+        if (w == 0.0f)
+            continue;
+        float x = p[0] / w;
+        if (x < min_x)
+            min_x = x;
+        if (x > max_x)
+            max_x = x;
+    }
+    if (min_x > max_x)
+        return -1.0f;
+    return (min_x + max_x) * 0.5f;
+}
+
 void bk_clear(const void *p)
 {
     const ClearCmd *c = p;
@@ -881,6 +1035,12 @@ static int blit_tex_w, blit_tex_h;
 void bk_quad(const void *p)
 {
     const QuadCmd *q = p;
+    /* PR #10 (Issue 2): suppress the cursor sprite if this blit is it
+     * (a small blit at the cursor position in a menu). The cursor is a
+     * D3D draw, not a blit, so this rarely fires -- it is here for
+     * completeness, matching bk_draw. */
+    if (rect_is_cursor_sprite((float)q->dr.l, (float)q->dr.r, (float)q->dr.t, (float)q->dr.b))
+        return;
     const int w = q->w, h = q->h;
     glBindTexture(GL_TEXTURE_2D, rq_tex_name(q->tex));
 #if defined(__vita__)
@@ -940,10 +1100,20 @@ void bk_quad(const void *p)
             backdrop_done = 1;
         }
     }
-    load_screen_ortho_mode(0, blit_full, 0);
-    float m[16];
-    ortho_matrix(0, B.rt_w, B.rt_h, 0, -1, 1, m);
-    c_load_matrix(GL_PROJECTION, m);
+    if (!B.menu_cover) {
+        /* PR #10 (Issue 1): gameplay blits are re-anchored (see
+         * load_hud_ortho) -- full-width centre mapping at uniform scale,
+         * instead of the centred rect. The crosshair lands at the exact
+         * screen centre; health/ammo at the corners. Menu blits keep the
+         * centred-rect / backdrop path below. */
+        float cx = (float)(q->dr.l + q->dr.r) * 0.5f;
+        load_hud_ortho(cx, 0);
+    } else {
+        load_screen_ortho_mode(0, blit_full, 0);
+        float m[16];
+        ortho_matrix(0, B.rt_w, B.rt_h, 0, -1, 1, m);
+        c_load_matrix(GL_PROJECTION, m);
+    }
     const Rect *sr = &q->sr, *dr = &q->dr;
     float u0 = (float)sr->l / (float)w, u1 = (float)sr->r / (float)w;
     float v0 = (float)sr->t / (float)h, v1 = (float)sr->b / (float)h;
@@ -1434,6 +1604,18 @@ static int draw_is_viewmodel(const DrawCmd *d, const float *wv)
     if (B.menu_cover)
         return 0;   /* gameplay only: the viewmodel exists only in-game */
     float tx = wv[12], ty = wv[13], tz = wv[14];
+    /* PR #10 (Issue 3b): origin diagnostic. Log the modelview origin (plus
+     * nv, VBO and texture) of the first 150 non-pretransformed gameplay
+     * draws, once per launch, so the viewmodel's real origin cluster can
+     * be read from logcat and the bounds below refined from data instead
+     * of guessed. The viewmodel is drawn every frame in gameplay, so it
+     * is in this burst. Grep logcat for "vm-origin". */
+    static int vm_origin_logged;
+    if (vm_origin_logged < 150) {
+        vm_origin_logged++;
+        rt_log("igi: vm-origin nv=%u vbo=%u tex=%u origin=(%.3f, %.3f, %.3f)\n",
+               d->nv, d->A.vbo, d->stage[0].tex, tx, ty, tz);
+    }
     /* (a) modelview origin: close in front, low, roughly centred. World
      * geometry is excluded: a guard's origin is at its feet/centre,
      * ~1.6 units below the camera (ty <= -0.8); walls/floors have their
@@ -1441,9 +1623,24 @@ static int draw_is_viewmodel(const DrawCmd *d, const float *wv)
     if (tz >= 0.05f && tz <= 1.0f && ty >= -0.6f && ty <= 0.05f &&
         tx >= -0.5f && tx <= 0.5f)
         return 1;
+    /* (c) VBO draw, wider origin box (PR #10). A skinned mesh (the
+     * viewmodel) is rendered from the shared dynamic vertex buffer, so
+     * test (b) can never see its vertices (A.pos is a buffer offset, not
+     * a CPU pointer on Android). If the skin output is world-space the
+     * origin is the weapon's position rather than a camera-relative one
+     * and may sit just outside test (a)'s narrow box. This wider box is
+     * a first approximation -- the vm-origin log above records the real
+     * cluster, from which the bounds are to be refined. It still excludes
+     * guards (origin at the feet, ~1.6 below the camera) and distant
+     * geometry. Applies to VBO draws only; client-memory draws use (b). */
+    if (d->A.vbo != 0 && tz >= -0.1f && tz <= 1.5f && ty >= -0.9f && ty <= 0.2f &&
+        tx >= -0.8f && tx <= 0.8f)
+        return 1;
     /* (b) vertex sample, small meshes only. (nv == 0 would underflow the
-     * (nv - 1) index math below, so it returns here.) */
-    if (d->nv == 0 || d->nv > 1500 || !d->A.pos || d->L.pos_size != 3 || d->A.vbo != 0)
+     * (nv - 1) index math below, so it returns here.) PR #10: the cap is
+     * the engine's 4000, not 1500 -- a weapon + arms skinned mesh can
+     * exceed 1500 vertices; the sample cost is bounded (5 vertices). */
+    if (d->nv == 0 || d->nv > 4000 || !d->A.pos || d->L.pos_size != 3 || d->A.vbo != 0)
         return 0;
     int stride = d->A.stride > 0 ? d->A.stride : (int)(3 * sizeof(float));
     const char *base = (const char *)d->A.pos;
@@ -1473,6 +1670,20 @@ static void apply_transforms(const DrawCmd *d)
          * world draws did not, tearing the world apart vertically. */
         int perspective_projected = draw_is_perspective_projected(d);
         int full = !perspective_projected && draw_is_full_target(d);
+        /* PR #10 (Issue 1): gameplay HUD draws are re-anchored to the
+         * screen edges (full-width centre mapping, uniform scale -- see
+         * load_hud_ortho) instead of the centred 4:3 rect. Menu draws
+         * and full-target backdrops keep the centred rect. VBO draws
+         * cannot be read here, so they keep the centred rect (unchanged)
+         * -- if the HUD is still inset on device, its draws are VBO and
+         * the centre must come from another source. */
+        if (!B.menu_cover && !perspective_projected && !full) {
+            float cx = draw_centre_x(d);
+            if (cx >= 0.0f) {
+                load_hud_ortho(cx, d->stage[0].tex && d->stage[0].magf == GL_NEAREST);
+                return;
+            }
+        }
         load_screen_ortho_mode(d->stage[0].tex && d->stage[0].magf == GL_NEAREST, full,
                                perspective_projected);
         return;
@@ -1510,6 +1721,18 @@ static void apply_transforms(const DrawCmd *d)
      * is removed -- it patched the position for what was actually an FOV
      * cause.) */
     int is_viewmodel = draw_is_viewmodel(d, wv);
+    /* PR #10 (Issue 3b): log once when the gate fires, so the next logcat
+     * proves the viewmodel was detected and kept at native FOV. If this
+     * line never appears during gameplay, detection is confirmed dead and
+     * the widening below must be revisited (see the vm-origin log). */
+    if (is_viewmodel) {
+        static int vm_logged;
+        if (!vm_logged) {
+            vm_logged = 1;
+            rt_log("igi: viewmodel draw kept at native FOV (nv=%u pos_size=%d vbo=%u tex=%u origin=(%.3f, %.3f, %.3f))\n",
+                   d->nv, d->L.pos_size, d->A.vbo, d->stage[0].tex, wv[12], wv[13], wv[14]);
+        }
+    }
     /* D3D clip-space z is [0, w]; GL wants [-w, w]: z' = 2z - w. */
     float p[16];
     mat_copy(p, d->proj);
@@ -1611,6 +1834,11 @@ void bk_draw(const void *cmd)
     const Layout *L = &d->L;
     const DrawArrays *A = &d->A;
     const uint32_t nv = d->nv, ni = d->ni;
+    /* PR #10 (Issue 2): suppress the game's menu cursor sprite. The cursor
+     * position is still tracked for hit-testing and the D-pad highlight;
+     * only its rendering is hidden. See draw_is_cursor_sprite(). */
+    if (draw_is_cursor_sprite(d))
+        return;
     uint64_t t0 = bk_now();
 #if defined(__vita__)
     /* The arena buffer objects point at this draw's data (no copy in vitaGL). */
@@ -1992,13 +2220,13 @@ static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float 
         btn_line(cx, cy - r * 0.78f, cx, cy - r * 0.34f, t);
         btn_line(cx, cy + r * 0.34f, cx, cy + r * 0.78f, t);
         break;
-    case AND_ICON_RUN:           /* sprint: a crouching rifleman, rifle forward (as in the reference) */
-        btn_circle_fill(cx - 8 * u, cy - 30 * u, 6 * u);                        /* head */
-        btn_line(cx - 6 * u, cy - 22 * u, cx + 8 * u, cy - 2 * u, t);           /* torso, leaning forward */
-        btn_line(cx + 6 * u, cy - 12 * u, cx - 26 * u, cy - 16 * u, t * 1.5f);  /* rifle, pointing forward */
-        btn_line(cx - 2 * u, cy - 10 * u, cx - 16 * u, cy - 14 * u, t);         /* arm to the rifle */
-        btn_line(cx + 8 * u, cy - 2 * u, cx + 22 * u, cy + 20 * u, t);          /* leg front */
-        btn_line(cx + 8 * u, cy - 2 * u, cx - 12 * u, cy + 24 * u, t);          /* leg back, kneeling */
+    case AND_ICON_RUN:           /* sprint: an upright running figure, mid-stride (PR #10 -- not crouched) */
+        btn_circle_fill(cx + 2 * u, cy - 32 * u, 6 * u);                        /* head */
+        btn_line(cx + 2 * u, cy - 24 * u, cx, cy + 2 * u, t);                  /* torso, upright */
+        btn_line(cx + 2 * u, cy - 18 * u, cx + 20 * u, cy - 2 * u, t);         /* arm front, swinging forward */
+        btn_line(cx + 2 * u, cy - 18 * u, cx - 16 * u, cy - 4 * u, t);         /* arm back, swinging back */
+        btn_line(cx, cy + 2 * u, cx + 22 * u, cy + 26 * u, t);                 /* leg front, stride forward */
+        btn_line(cx, cy + 2 * u, cx - 20 * u, cy + 28 * u, t);                 /* leg back, stride back */
         break;
     case AND_ICON_JUMP:          /* jump: a leaping figure, mid-stride (as in the reference) */
         btn_circle_fill(cx + 10 * u, cy - 34 * u, 6 * u);                       /* head */

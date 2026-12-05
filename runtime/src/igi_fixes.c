@@ -64,6 +64,7 @@
 #define WIDGET_Y 0x24u
 #define WIDGET_W 0x28u
 #define WIDGET_H 0x2Cu
+#define WIDGET_CLASS 0x00u    /* class/vtable pointer at the object's head (PR #10) */
 #define WIDGET_MAX 64u             /* a sane cap on a window's widget array */
 
 static uint32_t cutscene_window;     /* window object seen in the cutscene state */
@@ -173,7 +174,31 @@ int igi_menu_widgets(IgiMenuWidget *out, int max, int *focus)
         out[n].y = (int32_t)RD32(w + WIDGET_Y);
         out[n].w = ww;
         out[n].h = wh;
+        /* PR #10 (Issue 5): record the class pointer (offset 0x00) and
+         * classify by the full-width-row heuristic -- a value widget
+         * (ListBox/ToggleBox) is a full-width row (Configurations and
+         * Customize rows are 454x25); a plain button (MenuText) is
+         * narrower and/or taller. The class values are runtime pointers
+         * and cannot be identified from static code, so the heuristic is
+         * used here (do NOT guess a class value). The dump below records
+         * the real rects and class pointers per screen, so the
+         * classification can be upgraded to a class check once the
+         * ListBox/ToggleBox class values are read from a logcat. */
+        out[n].cls = RD32(w + WIDGET_CLASS);
+        out[n].is_value = (ww >= 400 && wh <= 30);
         n++;
+    }
+    /* Dump the widget list (rect, class, value?) once per window, so a
+     * logcat shows the real rects and class pointers for the current
+     * screen -- used to verify the heuristic and to learn the ListBox /
+     * ToggleBox class values. Grep logcat for "menu widget". */
+    static uint32_t dump_window;
+    if (n > 0 && ui_window != dump_window) {
+        dump_window = ui_window;
+        for (int i = 0; i < n; i++)
+            rt_log("igi: menu widget %d: rect=(%d,%d,%dx%d) cls=0x%08X %s\n",
+                   out[i].index, out[i].x, out[i].y, out[i].w, out[i].h,
+                   out[i].cls, out[i].is_value ? "VALUE" : "button");
     }
     if (focus)
         *focus = focus_idx;

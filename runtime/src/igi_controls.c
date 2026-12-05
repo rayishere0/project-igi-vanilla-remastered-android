@@ -443,6 +443,73 @@ static void replace_keyboard_bindings(void)
 }
 
 #if defined(__ANDROID__)
+/* PR #10 (Issue 6a): dump the game's mouse-button bindings once at startup,
+ * so the next logcat proves what right mouse actually does. The port drives
+ * raw right mouse for the Aim button, but the game's own mouse bindings
+ * (game data, config.qvm / DEFAULT_BINDINGS) may map right mouse to
+ * NextWeapon -- which is why Aim switches the gun. This logs every
+ * NON-keyboard entry (device != 1) in the retail defaults and in each
+ * player's table, with the action name looked up from ACTION_TABLE. The
+ * mouse device value is NOT assumed (no DEVICE_MOUSE constant exists in
+ * the repo) -- it is revealed by the log. Grep logcat for "mouse bind".
+ * Do NOT change the Aim mapping before this log exists. */
+static uint32_t row_count(void);   /* defined below (second controls) */
+
+static const char *action_name_for(uint32_t bit, char *buf, size_t bufsz)
+{
+    uint32_t n = row_count();
+    for (uint32_t i = 0; i < n; i++) {
+        if (RD32(ACTION_TABLE + i * KEY_ENTRY_SIZE + 32u) == bit) {
+            const char *src = (const char *)(g_mem + ACTION_TABLE + i * KEY_ENTRY_SIZE);
+            size_t k = 0;
+            while (k + 1 < bufsz && k < 32u && src[k]) {
+                buf[k] = src[k];
+                k++;
+            }
+            buf[k] = '\0';
+            return buf;
+        }
+    }
+    return "?";
+}
+
+static void log_mouse_bindings(void)
+{
+    static int logged;
+    if (logged)
+        return;
+    logged = 1;
+    char name[33];
+    rt_log("igi: mouse bindings (retail defaults, %u entries; device 1 = keyboard):\n", DEFAULT_COUNT);
+    for (uint32_t i = 0; i < DEFAULT_COUNT; i++) {
+        uint32_t e = DEFAULT_BINDINGS + i * 12u;
+        uint32_t action = RD32(e), device = RD32(e + 4u), code = RD32(e + 8u);
+        if (device == DEVICE_KEYBOARD)
+            continue;
+        rt_log("igi: mouse bind default: dev=%u code=%u action=%s (0x%08X)\n",
+               device, code, action_name_for(action, name, sizeof(name)), action);
+    }
+    for (uint32_t p = 0; p < MAX_PLAYERS; p++) {
+        uint32_t table = PLAYER_BINDINGS + p * PLAYER_STRIDE;
+        uint32_t count = RD32(PLAYER_COUNT + p * PLAYER_STRIDE);
+        if (count == 0u || count > MAX_BINDINGS)
+            continue;
+        int any = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t e = table + i * 12u;
+            uint32_t action = RD32(e), device = RD32(e + 4u), code = RD32(e + 8u);
+            if (device == DEVICE_KEYBOARD)
+                continue;
+            if (!any) {
+                rt_log("igi: mouse bindings (player %u table, %u entries):\n", p, count);
+                any = 1;
+            }
+            rt_log("igi: mouse bind player %u: dev=%u code=%u action=%s (0x%08X)\n",
+                   p, device, code, action_name_for(action, name, sizeof(name)), action);
+        }
+    }
+}
+
 /* Android: the on-screen buttons and the controller press pad keys (IGI_VK_*),
  * but the pad scheme is off on Android, so those keys are bound to nothing and
  * the buttons (and the controller's buttons) do nothing -- "nothing is mapped".
@@ -458,6 +525,10 @@ static void replace_keyboard_bindings(void)
  * game, so the added entries are bound. */
 static void ensure_pad_bindings(void)
 {
+    /* PR #10 (Issue 6a): dump the mouse bindings once, so the next logcat
+     * proves what right mouse does (Aim switches the gun if the game's own
+     * bindings map it to NextWeapon). The Aim mapping is NOT changed here. */
+    log_mouse_bindings();
     /* Last count logged per player; 0xFFFFFFFF = never logged. */
     static uint32_t logged_count[MAX_PLAYERS];
     static int logged_init;
