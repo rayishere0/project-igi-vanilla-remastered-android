@@ -648,8 +648,46 @@ static int draw_is_full_target(const DrawCmd *d)
      * which never treats a perspective-projected draw as a backdrop. */
     float edge_x = (float)B.rt_w * 0.05f;
     float edge_y = (float)B.rt_h * 0.05f;
-    return min_x <= edge_x && max_x >= (float)B.rt_w - edge_x && min_y <= edge_y &&
-           max_y >= (float)B.rt_h - edge_y;
+    if (min_x <= edge_x && max_x >= (float)B.rt_w - edge_x && min_y <= edge_y &&
+        max_y >= (float)B.rt_h - edge_y)
+        return 1;
+    /* PR #8: the main-menu backdrop does NOT span the target to within 5%
+     * (it is inset, tiled, or drawn as a sub-rect), so the edge test above
+     * never fires for it -- that is why the black bars survived PR #7,
+     * which only widened the tolerance. A backdrop is a LARGE draw, not
+     * an edge-exact one: when the menu cover is on, a pre-transformed 2D
+     * draw that covers at least half the render target in BOTH dimensions
+     * is the backdrop (or the pause menu's full-screen dim fill) and goes
+     * full-screen. UI panels are well under half the target wide
+     * (main-menu panel ~39%, pause panel ~44%), so they stay in the
+     * centred rect. This is a size rule, not a wider tolerance. Gated on
+     * menu_cover so gameplay HUD is untouched. */
+    if (B.menu_cover && (max_x - min_x) >= (float)B.rt_w * 0.5f &&
+        (max_y - min_y) >= (float)B.rt_h * 0.5f)
+        return 1;
+    return 0;
+}
+
+/* Are all valid RHW values (p[3]) constant and ~1.0? TL 2D draws use RHW
+ * 1.0 (w = 1, screen-space vertices); world geometry has RHW = 1/z, which
+ * varies across the mesh or sits far from 1.0. */
+static int draw_rhw_is_one(const DrawCmd *d)
+{
+    if (!d->A.pos || d->nv < 3)
+        return 0;
+    int stride = d->A.stride > 0 ? d->A.stride : (int)(4 * sizeof(float));
+    const char *base = (const char *)d->A.pos;
+    unsigned valid = 0;
+    for (uint32_t i = 0; i < d->nv; i++) {
+        const float *p = (const float *)(base + (size_t)i * (size_t)stride);
+        float rhw = p[3];
+        if (!isfinite(rhw) || rhw <= 0.0f)
+            continue;
+        if (fabsf(rhw - 1.0f) > 0.01f)
+            return 0;
+        valid++;
+    }
+    return valid >= 3;
 }
 
 /* The original game CPU-projects terrain and a few world meshes into
@@ -671,9 +709,26 @@ static int draw_is_perspective_projected(const DrawCmd *d)
 {
     if (!d->L.pretransformed || d->A.vbo != 0 || d->L.pos_size != 4 || d->nv < 3 || !d->A.pos)
         return 0;
-    /* Perspective projection recorded with this draw: world geometry. */
-    if (fabsf(d->proj[11] - 1.0f) < 0.001f && fabsf(d->proj[15]) < 0.001f)
+    /* Perspective projection recorded with this draw: world geometry --
+     * EXCEPT a 2D pass drawn with the perspective matrix still active.
+     * The game draws TL (pre-transformed) vertices without switching to
+     * ortho, so a menu drawn over the 3D world (the in-game pause menu)
+     * records a perspective matrix even though its vertices are screen
+     * space. TL 2D draws use RHW ~ 1.0 (w = 1); world geometry has RHW
+     * = 1/z, which varies across the mesh or sits far from 1.0. So a
+     * perspective-matrix draw whose RHW is constant and ~1.0 is 2D, not
+     * world. (PR #8: without this the pause menu is misclassified as
+     * world and drawn stretched in the full framebuffer, and its taps
+     * miss because to_game maps through the centred rect.) Edge case: a
+     * flat world surface at exactly z = 1.0 from the camera would also
+     * read RHW ~ 1.0 and be drawn in the centred rect for that frame --
+     * transient and rare, versus the pause menu being permanently
+     * stretched. */
+    if (fabsf(d->proj[11] - 1.0f) < 0.001f && fabsf(d->proj[15]) < 0.001f) {
+        if (draw_rhw_is_one(d))
+            return 0;
         return 1;
+    }
     /* Orthographic projection recorded with this draw: 2D menu/HUD. */
     if (fabsf(d->proj[11]) < 0.001f && fabsf(d->proj[15] - 1.0f) < 0.001f)
         return 0;
@@ -849,11 +904,19 @@ void bk_quad(const void *p)
      * scenery): stretch it to fill the screen, as for a full-target 2D
      * draw above. Any other blit is a UI element and keeps the centred
      * aspect-preserving rect. Same 5% tolerance as draw_is_full_target:
-     * a backdrop blit drawn slightly inset still counts as full-screen. */
+     * a backdrop blit drawn slightly inset still counts as full-screen.
+     * PR #8: same size rule as draw_is_full_target -- a backdrop blit
+     * that is large (>= 50% of the target in both dimensions) but not
+     * edge-exact also goes full-screen, because the main-menu backdrop
+     * does not span the target to within 5% (PR #7's tolerance did not
+     * catch it). Gated on menu_cover so gameplay blits are untouched. */
     int edge_x = (int)((float)B.rt_w * 0.05f);
     int edge_y = (int)((float)B.rt_h * 0.05f);
-    load_screen_ortho_mode(0, q->dr.l <= edge_x && q->dr.t <= edge_y &&
-                              q->dr.r >= B.rt_w - edge_x && q->dr.b >= B.rt_h - edge_y, 0);
+    int blit_full = (q->dr.l <= edge_x && q->dr.t <= edge_y &&
+                     q->dr.r >= B.rt_w - edge_x && q->dr.b >= B.rt_h - edge_y) ||
+                    (B.menu_cover && (q->dr.r - q->dr.l) >= B.rt_w / 2 &&
+                     (q->dr.b - q->dr.t) >= B.rt_h / 2);
+    load_screen_ortho_mode(0, blit_full, 0);
     float m[16];
     ortho_matrix(0, B.rt_w, B.rt_h, 0, -1, 1, m);
     c_load_matrix(GL_PROJECTION, m);
@@ -1323,6 +1386,62 @@ static void apply_states_now(const DrawCmd *d)
     }
 }
 
+/* PR #8 viewmodel offset. Jones's first-person weapon + arms sit too far
+ * forward / too high, so the shoulder clips into the screen. The viewmodel
+ * transform lives in the recompiled game code (generated at build time,
+ * not in this repo), so the offset is applied here, in the modelview, for
+ * draws that ARE the viewmodel. The modelview is a row-major D3D matrix:
+ * wv[12..14] is the mesh origin in view space (x right, y up, z forward,
+ * camera looks down +z). "Back" is +z (away from the camera), "down" is
+ * -y. The offset is applied to a COPY so the cached wv (reused by
+ * consecutive draws with the same world/view) is never corrupted. Tune
+ * VM_BACK / VM_DOWN by eye on device.
+ *
+ * Detection: a viewmodel draw is a 3D mesh (not pre-transformed) drawn in
+ * gameplay whose geometry sits very close to the camera, low and centred.
+ * Two tests: (a) the modelview origin (works when the mesh has a proper
+ * world matrix positioning it by the camera); (b) a vertex sample (works
+ * when the mesh is skinned into world space and drawn with an identity
+ * world matrix -- then the origin test sees the camera position, not the
+ * mesh). The vertex test samples 5 vertices spread over the mesh and
+ * requires ALL of them close to the camera, and the mesh small, so a
+ * wall/floor the player stands against (large, or only partly close)
+ * does not count. */
+#define VM_BACK 0.30f
+#define VM_DOWN 0.10f
+static int draw_is_viewmodel(const DrawCmd *d, const float *wv)
+{
+    if (B.menu_cover)
+        return 0;   /* gameplay only: the viewmodel exists only in-game */
+    float tx = wv[12], ty = wv[13], tz = wv[14];
+    /* (a) modelview origin: close in front, low, roughly centred. World
+     * geometry is excluded: a guard's origin is at its feet/centre,
+     * ~1.6 units below the camera (ty <= -0.8); walls/floors have their
+     * origin far from the camera. */
+    if (tz >= 0.05f && tz <= 1.0f && ty >= -0.6f && ty <= 0.05f &&
+        tx >= -0.5f && tx <= 0.5f)
+        return 1;
+    /* (b) vertex sample, small meshes only. (nv == 0 would underflow the
+     * (nv - 1) index math below, so it returns here.) */
+    if (d->nv == 0 || d->nv > 1500 || !d->A.pos || d->L.pos_size != 3 || d->A.vbo != 0)
+        return 0;
+    int stride = d->A.stride > 0 ? d->A.stride : (int)(3 * sizeof(float));
+    const char *base = (const char *)d->A.pos;
+    static const uint32_t frac[5] = { 0, 1, 2, 3, 4 };   /* 0, 1/4, 1/2, 3/4, end */
+    for (int k = 0; k < 5; k++) {
+        uint32_t i = (uint32_t)((uint64_t)(d->nv - 1) * frac[k] / 4);
+        const float *p = (const float *)(base + (size_t)i * (size_t)stride);
+        /* Row-vector transform by the modelview: v' = v * wv. */
+        float vx = p[0] * wv[0] + p[1] * wv[4] + p[2] * wv[8] + wv[12];
+        float vy = p[0] * wv[1] + p[1] * wv[5] + p[2] * wv[9] + wv[13];
+        float vz = p[0] * wv[2] + p[1] * wv[6] + p[2] * wv[10] + wv[14];
+        if (vz < -0.3f || vz > 1.5f || vy < -0.9f || vy > 0.3f ||
+            vx < -0.8f || vx > 0.8f)
+            return 0;
+    }
+    return 1;
+}
+
 static void apply_transforms(const DrawCmd *d)
 {
     if (d->L.pretransformed) {
@@ -1391,7 +1510,24 @@ static void apply_transforms(const DrawCmd *d)
         mat_mul(d->world, d->view, wv);
         wv_valid = 1;
     }
-    c_load_matrix(GL_MODELVIEW, wv);
+    /* PR #8: move the first-person viewmodel (weapon + arms) back and down
+     * so Jones's shoulder stops clipping into the screen. Applied to a
+     * COPY -- the cached wv above must stay pristine for the next draw. */
+    if (draw_is_viewmodel(d, wv)) {
+        float mvm[16];
+        mat_copy(mvm, wv);
+        mvm[14] += VM_BACK;   /* back, away from the camera (+z = forward) */
+        mvm[13] -= VM_DOWN;   /* down */
+        c_load_matrix(GL_MODELVIEW, mvm);
+        static int vm_logged;
+        if (!vm_logged) {
+            vm_logged = 1;
+            rt_log("igi: viewmodel offset applied (origin %.2f %.2f %.2f, back %.2f down %.2f)\n",
+                   wv[12], wv[13], wv[14], VM_BACK, VM_DOWN);
+        }
+    } else {
+        c_load_matrix(GL_MODELVIEW, wv);
+    }
 }
 
 static GLenum gl_prim(int prim)
@@ -1863,13 +1999,12 @@ static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float 
         btn_line(cx - 20 * u, cy, cx + 20 * u, cy, t);
         btn_line(cx - 20 * u, cy + 16 * u, cx + 20 * u, cy + 16 * u, t);
         break;
-    case AND_ICON_STANCE:        /* stance: a standing figure (larger, as in the reference) */
-        btn_circle_fill(cx, cy - 36 * u, 7 * u);                              /* head */
-        btn_line(cx, cy - 28 * u, cx, cy + 12 * u, t);                         /* torso */
-        btn_line(cx, cy - 18 * u, cx - 18 * u, cy + 2 * u, t);                 /* arm L */
-        btn_line(cx, cy - 18 * u, cx + 18 * u, cy + 2 * u, t);                 /* arm R */
-        btn_line(cx, cy + 12 * u, cx - 16 * u, cy + 44 * u, t);                /* leg L */
-        btn_line(cx, cy + 12 * u, cx + 16 * u, cy + 44 * u, t);                /* leg R */
+    case AND_ICON_GOGGLES:       /* goggles/binoculars: two lens rings + bridge (PR #8) */
+        btn_circle_outline(cx - 15 * u, cy - 4 * u, 13 * u, t);               /* lens L */
+        btn_circle_outline(cx + 15 * u, cy - 4 * u, 13 * u, t);               /* lens R */
+        btn_line(cx - 2 * u, cy - 10 * u, cx + 2 * u, cy - 10 * u, t);        /* bridge */
+        btn_line(cx - 15 * u, cy + 9 * u, cx - 22 * u, cy + 22 * u, t);       /* barrel L */
+        btn_line(cx + 15 * u, cy + 9 * u, cx + 22 * u, cy + 22 * u, t);       /* barrel R */
         break;
     case AND_ICON_RELOAD:        /* reload: three slanted bars + a small arrow (as in the reference) */
         btn_line(cx - 16 * u, cy - 18 * u, cx - 12 * u, cy + 18 * u, t * 1.5f);

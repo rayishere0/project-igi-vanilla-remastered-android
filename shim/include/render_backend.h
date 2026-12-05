@@ -129,7 +129,7 @@ enum {
     AND_ICON_RUN,        /* sprint: a crouching rifleman */
     AND_ICON_JUMP,       /* jump: a leaping figure */
     AND_ICON_HAMBURGER,  /* menu: three lines */
-    AND_ICON_STANCE,     /* stance: a standing figure */
+    AND_ICON_GOGGLES,    /* goggles/binoculars: two lens circles + bridge (PR #8) */
     AND_ICON_RELOAD,     /* reload: three slanted bars + a small arrow */
     AND_ICON_USE,        /* use/activate: a door with an arrow leaving right */
     AND_ICON_WEAPON,     /* next weapon: two opposing arrows */
