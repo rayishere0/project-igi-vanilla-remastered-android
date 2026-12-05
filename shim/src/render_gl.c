@@ -894,6 +894,49 @@ uint32_t render_texture_get(Surface *s)
     return r;
 }
 
+/* PR #11 (Issue 4): texture-size lookup for the backdrop-by-texture fix.
+ * A menu backdrop is a full-screen picture (mainmenu.pic, 640x480 = the
+ * render-target size). The Surface carries no filename, and the .pic may
+ * live inside a .res archive, so the filename is not visible at the
+ * texture layer -- the stable identifier is the texture's size: a
+ * texture exactly the size of the render target, drawn in a menu, is a
+ * full-screen menu picture. Record (GL texture name -> surface size)
+ * when a texture is first created; render_tex_size() reads it back for
+ * the backend's backdrop classification (render_backend.c). */
+#define TEX_SIZE_TAB 512
+static struct { GLuint tex; int w, h; } tex_size_tab[TEX_SIZE_TAB];
+static int tex_size_next;
+
+static void tex_size_record(GLuint tex, int w, int h)
+{
+    if (!tex)
+        return;
+    for (int i = 0; i < TEX_SIZE_TAB; i++)
+        if (tex_size_tab[i].tex == tex) {
+            tex_size_tab[i].w = w;
+            tex_size_tab[i].h = h;
+            return;
+        }
+    tex_size_tab[tex_size_next].tex = tex;
+    tex_size_tab[tex_size_next].w = w;
+    tex_size_tab[tex_size_next].h = h;
+    tex_size_next = (tex_size_next + 1) % TEX_SIZE_TAB;
+}
+
+/* Look up a texture's surface size by GL name. Returns 1 and fills *w/*h
+ * when known, 0 when the texture was never recorded (e.g. the white
+ * fallback texture). Declared in render_backend.h. */
+int render_tex_size(uint32_t gl_tex, int *w, int *h)
+{
+    for (int i = 0; i < TEX_SIZE_TAB; i++)
+        if (tex_size_tab[i].tex == (GLuint)gl_tex) {
+            *w = tex_size_tab[i].w;
+            *h = tex_size_tab[i].h;
+            return 1;
+        }
+    return 0;
+}
+
 static uint32_t texture_get(Surface *s)
 {
     if (!s)
@@ -952,6 +995,7 @@ static uint32_t texture_get(Surface *s)
         GLuint t;
         glGenTextures(1, &t);
         s->gl_tex = t;
+        tex_size_record(t, (int)s->w, (int)s->h);   /* PR #11: backdrop-by-texture lookup */
     }
     glBindTexture(GL_TEXTURE_2D, s->gl_tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);

@@ -436,7 +436,7 @@ static AndroidButtonDef android_buttons[AB_COUNT] = {
     { AND_ICON_STICK,     0, 0, NULL,   0.139f, 0.877f, 0.063f, ABK_STICK, 0,              0, 0 },          /* joystick */
     { AND_ICON_GOGGLES,   0, 1, NULL,   0.958f, 0.375f, 0.080f, ABK_PAD,   PAD_DPAD_UP,    0, 0 },          /* goggles (binoculars; PR #8, replaces stance) */
     { AND_ICON_BULLET,    0, 1, NULL,   0.867f, 0.758f, 0.133f, ABK_PAD,   PAD_R,          0, 0 },          /* fire */
-    { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.961f, 0.645f, 0.093f, ABK_MOUSE, 0,              1, 0 },          /* aim */
+    { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.961f, 0.645f, 0.093f, ABK_PAD,   PAD_REAR_UP,  0, 0 },          /* aim (PR #11: ZoomIn via PAD_REAR_UP, not right mouse -- right mouse is NextWeapon in the game's own bindings, log-proven) */
     { AND_ICON_RUN,       0, 1, NULL,   0.920f, 0.947f, 0.085f, ABK_PAD,   PAD_DPAD_DOWN,  0, 0 },          /* sprint */
     { AND_ICON_JUMP,      0, 1, NULL,   0.970f, 0.795f, 0.079f, ABK_PAD,   PAD_CROSS,      0, 0 },          /* jump */
     { AND_ICON_RELOAD,    0, 1, NULL,   0.855f, 0.948f, 0.079f, ABK_PAD,   PAD_SQUARE,     0, 0 },          /* reload */
@@ -533,7 +533,9 @@ static int android_button_hit(float x, float y)
  * action. Stance presses Crouch (PAD_L), which the game cycles
  * stand -> crouch -> prone. Sprint presses ToggleWalkRun (PAD_DPAD_DOWN);
  * the game toggles walk/run on the press, so each tap flips it. Aim holds
- * the right mouse button. Menu and Skip press Escape (the pause menu in
+ * ZoomIn (PAD_REAR_UP, IGI_VK_REAR_UP -- PR #11: raw right mouse is
+ * NextWeapon in the game's own bindings, so it switched the gun). Menu and
+ * Skip press Escape (the pause menu in
  * gameplay, the cutscene skip in a cutscene). */
 static void android_button_set(int id, int down)
 {
@@ -1211,8 +1213,36 @@ static int menu_tap_activate(int32_t gx, int32_t gy)
     int focus = -1;
     int n = igi_menu_widgets(v, 64, &focus);
     (void)focus;
+    /* PR #11 (Issue 2): widen the tap targets of vertically-stacked plain
+     * buttons (the pause menu rows) to the full game width. A MenuText's
+     * runtime rect is its text width (~100 px), so a tap just off the text
+     * misses even though the panel is wide -- and the script CANNOT widen
+     * a MenuText (it has no geometry args; the game's MenuFrame layout
+     * sizes it from the text), so the widening is done here, in the
+     * hit-test, not in the patch. Only plain buttons (is_value == 0) in a
+     * Y band shared with no other widget are widened: a value row's label
+     * + ListBox/ToggleBox share a Y band, so their left/right tap zones
+     * are preserved, and a value widget's own rect (with its arrow zones)
+     * is never widened. A tap anywhere on a widened row's band activates
+     * that row -- the standard full-width-row behaviour. */
     for (int i = 0; i < n; i++) {
-        if (gx >= v[i].x - margin && gx < v[i].x + v[i].w + margin &&
+        int32_t x0 = v[i].x, x1 = v[i].x + v[i].w;
+        if (!v[i].is_value) {
+            int shares_y = 0;
+            for (int j = 0; j < n; j++) {
+                if (j == i)
+                    continue;
+                if (v[j].y < v[i].y + v[i].h && v[i].y < v[j].y + v[j].h) {
+                    shares_y = 1;
+                    break;
+                }
+            }
+            if (!shares_y) {
+                x0 = 0;     /* full game width (menus are 640x480) */
+                x1 = 640;
+            }
+        }
+        if (gx >= x0 - margin && gx < x1 + margin &&
             gy >= v[i].y - margin && gy < v[i].y + v[i].h + margin) {
             if (v[i].is_value) {
                 /* Value widget: arrow key by tap zone. Left third ->
