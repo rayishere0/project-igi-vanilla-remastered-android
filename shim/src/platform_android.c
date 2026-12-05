@@ -770,6 +770,32 @@ static int android_customise_hit(float x, float y)
     return best;
 }
 
+#define TAP_CLICK_HOLD 8         /* keep the synthesized click down for several polls */
+#define STICK_RADIUS_FRAC 0.094f /* drawable width for full stick deflection */
+#define STICK_DEADZONE_FRAC 0.038f
+
+typedef struct AndroidFinger {
+    SDL_FingerID id;
+    float x, y;      /* drawable pixels */
+    float down_x, down_y;
+    int active;
+    int released;    /* keep a same-poll tap visible for one input frame */
+} AndroidFinger;
+
+#define MAX_FINGERS 8
+static AndroidFinger fingers[MAX_FINGERS];
+static int touch_menu_tap_pending, touch_menu_tap_x, touch_menu_tap_y;
+static int touch_skip_release_click;
+
+typedef struct TouchReport {
+    int n;
+    struct {
+        SDL_FingerID id;
+        int x, y;    /* drawable pixels */
+        int released;
+    } r[MAX_FINGERS];
+} TouchReport;
+
 /* Exit customise mode: save the layout, clear the flag, and re-open the
  * pause menu (the entry popped it). The pause menu opens on an Escape tap
  * in gameplay, so queue one -- platform_push_key is the same mechanism real
@@ -985,32 +1011,6 @@ void platform_android_draw_overlays(void)
  * units on a 1920 panel, STICK_RADIUS 90 px). */
 #define TAP_MOVE_FRAC 0.05f      /* tolerate normal finger movement on a tap */
 #define TAP_FRAMES 60            /* accept a press lasting up to about a second */
-#define TAP_CLICK_HOLD 8         /* keep the synthesized click down for several polls */
-#define STICK_RADIUS_FRAC 0.094f /* drawable width for full stick deflection */
-#define STICK_DEADZONE_FRAC 0.038f
-
-typedef struct AndroidFinger {
-    SDL_FingerID id;
-    float x, y;      /* drawable pixels */
-    float down_x, down_y;
-    int active;
-    int released;    /* keep a same-poll tap visible for one input frame */
-} AndroidFinger;
-
-#define MAX_FINGERS 8
-static AndroidFinger fingers[MAX_FINGERS];
-static int touch_menu_tap_pending, touch_menu_tap_x, touch_menu_tap_y;
-static int touch_skip_release_click;
-
-typedef struct TouchReport {
-    int n;
-    struct {
-        SDL_FingerID id;
-        int x, y;    /* drawable pixels */
-        int released;
-    } r[MAX_FINGERS];
-} TouchReport;
-
 static void touch_report_build(TouchReport *t)
 {
     int dw, dh;
