@@ -3103,7 +3103,10 @@ void render_apply_settings(void)
     vita_settings_init();
     load_aspect_setting();
     update_letterbox();
-    perf.enabled = vita_settings_overlay();
+    /* PR #9: the Performance overlay setting is gone (its Customize row was
+     * removed); the overlay is off unless the IGI_OVERLAY=1 env var enables
+     * it (perf_frame_begin_swap, first frame). */
+    perf.enabled = 0;
 }
 
 /* On-screen touch buttons: the platform layer builds the layout (in drawable
@@ -3165,9 +3168,9 @@ static void perf_frame_begin_swap(void)
 {
     if (perf.enabled < 0) {
         const char *e = getenv("IGI_OVERLAY");
-        /* The overlay setting lives in the central store (igi.cfg overlay=);
-         * IGI_OVERLAY=1 forces it on for a quick desktop test. */
-        perf.enabled = (e && e[0] == '1') || vita_settings_overlay();
+        /* PR #9: the overlay setting is gone; IGI_OVERLAY=1 is now the only
+         * way to enable the performance overlay (a quick desktop test). */
+        perf.enabled = (e && e[0] == '1');
     }
     uint64_t now = win32_perf_counter();
     if (!perf.frame_start) {

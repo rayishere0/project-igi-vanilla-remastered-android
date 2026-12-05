@@ -30,6 +30,21 @@ const char *android_storage_path(void)
     return s_storage;
 }
 
+static char s_controls_path[1024 + 32];
+static int s_controls_path_ok;
+
+const char *android_controls_path(void)
+{
+    const char *root = android_storage_path();
+    if (!root)
+        return NULL;
+    if (!s_controls_path_ok) {
+        snprintf(s_controls_path, sizeof(s_controls_path), "%s/controls_layout.cfg", root);
+        s_controls_path_ok = 1;
+    }
+    return s_controls_path;
+}
+
 static char s_cfg[8192];
 static int s_loaded;
 

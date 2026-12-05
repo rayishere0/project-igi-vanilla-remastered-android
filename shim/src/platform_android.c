@@ -34,6 +34,7 @@
  * where it was. */
 #if defined(__ANDROID__)
 #include "platform.h"
+#include "android_customise.h"
 #include "android_settings.h"
 #include "android_startup.h"
 #include "bench.h"
@@ -106,6 +107,10 @@ static float stick_sensitivity = 1.0f;
  * control style. */
 static int onscreen_buttons_on;
 
+/* Custom touch layout (PR #9): load the saved button positions/sizes at
+ * startup; defined in the on-screen-buttons section below. */
+void android_customise_load_layout(void);
+
 /* (Re-)read the settings and apply them to the input state. */
 static void platform_android_apply_settings(void)
 {
@@ -134,6 +139,7 @@ void platform_init(void)
                  SDL_INIT_GAMECONTROLLER) != 0)
         rt_fatal(NULL, "SDL_Init: %s", SDL_GetError());
     platform_android_apply_settings();
+    android_customise_load_layout();   /* custom touch layout, if one was saved */
     /* The first-run check (main.c already verified pc/IGI.exe exists before
      * the game loads); log where the game data lives so a missing-file report
      * names the path. */
@@ -408,8 +414,15 @@ typedef struct AndroidButtonDef {
  * the joystick is a small plain filled circle. Skip shares Map's top-right
  * spot but never shows at the same time. (Sprint/jump resolved by a second
  * grounding pass: jump is the mid-right figure below aim, NOT in the bottom
- * row; the bottom row is weapon, reload, sprint.) */
-static const AndroidButtonDef android_buttons[AB_COUNT] = {
+ * row; the bottom row is weapon, reload, sprint.)
+ *
+ * The table is MUTABLE (not const): the custom touch layout
+ * (<storage>/controls_layout.cfg, PR #9) overrides cx/cy/d at startup, and
+ * customise mode edits the entries in place. It is initialised with the PR
+ * #6 1:1 defaults, which are the fallback for any button missing from the
+ * file. android_buttons_layout() reads this table, so an override changes
+ * the layout, hit-testing and drawing all at once. */
+static AndroidButtonDef android_buttons[AB_COUNT] = {
     { AND_ICON_HAMBURGER, 0, 0, NULL,   0.030f, 0.061f, 0.050f, ABK_KEY,   0,              0, DIK_ESCAPE },   /* menu */
     { AND_ICON_NONE,      0, 0, "Map",  0.927f, 0.073f, 0.0f,   ABK_PAD,   PAD_DPAD_RIGHT, 0, 0 },          /* map */
     { AND_ICON_STICK,     0, 0, NULL,   0.139f, 0.877f, 0.063f, ABK_STICK, 0,              0, 0 },          /* joystick */
@@ -482,19 +495,30 @@ static int android_button_visible(int id)
     return 0;
 }
 
-/* The visible button a drawable point is inside, or -1. */
+/* The visible button a drawable point is inside, or -1. PR #9: nearest
+ * centre, not first match in enum order -- when two buttons are close, a
+ * tap near the boundary must land on the button the finger is actually on,
+ * not the earlier-enum one whose padded rect also contains the point. */
 static int android_button_hit(float x, float y)
 {
+    int best = -1;
+    float best_d2 = 1e30f;
     for (int i = 0; i < AB_COUNT; i++) {
         if (!android_button_visible(i))
             continue;
         const AndroidButtonRect *r = &android_rects[i];
         float padx = r->w * 0.10f, pady = r->h * 0.10f;
-        if (x >= r->x - padx && x < r->x + r->w + padx &&
-            y >= r->y - pady && y < r->y + r->h + pady)
-            return i;
+        if (x < r->x - padx || x >= r->x + r->w + padx ||
+            y < r->y - pady || y >= r->y + r->h + pady)
+            continue;
+        float dx = x - (r->x + r->w * 0.5f), dy = y - (r->y + r->h * 0.5f);
+        float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = i;
+        }
     }
-    return -1;
+    return best;
 }
 
 /* Press or release a button (edge-triggered: only on change), driving its
@@ -579,6 +603,302 @@ void android_skip_buttons_cmd(ButtonsCmd *c, int pressed)
     c->n = 1;
 }
 
+/* ---- Customise Controls (PR #9) ------------------------------------------
+ * The pause menu's "Customise Controls" entry sets g_customise_mode (via the
+ * Android_EnterCustomise script function, runtime/src/android_customise.c);
+ * front_touch() then enters this branch instead of the normal gameplay/menu
+ * branch. The buttons are drawn over dimmed gameplay; dragging a button
+ * moves it; a ~0.6 s long-press on a button shows a resize handle at its
+ * bottom-right corner, and dragging (outward from the button) resizes it.
+ * The joystick can be moved and resized the same way. While in customise
+ * mode the buttons do NOT trigger game actions. The layout is saved to
+ * <storage>/controls_layout.cfg on Done / Back / drag-end, and loaded at
+ * startup (overriding the PR #6 1:1 defaults). */
+
+/* Short names for the layout file (one line per button: "FIRE 0.867 0.758
+ * 0.133"). AB_SKIP is not customisable (fixed top-right, cutscenes only). */
+static const char *android_button_file_name(int id)
+{
+    switch (id) {
+    case AB_MENU: return "MENU";
+    case AB_MAP: return "MAP";
+    case AB_STICK: return "STICK";
+    case AB_GOGGLES: return "GOGGLES";
+    case AB_FIRE: return "FIRE";
+    case AB_AIM: return "AIM";
+    case AB_SPRINT: return "SPRINT";
+    case AB_JUMP: return "JUMP";
+    case AB_RELOAD: return "RELOAD";
+    case AB_USE: return "USE";
+    case AB_WEAPON: return "WEAPON";
+    default: return NULL;
+    }
+}
+
+static int android_button_file_id(const char *name)
+{
+    for (int i = 0; i < AB_COUNT; i++) {
+        const char *n = android_button_file_name(i);
+        if (n && strcmp(n, name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/* Load the saved layout at startup, overriding the PR #6 1:1 defaults in
+ * android_buttons[]. A missing file (or a missing button in it) leaves that
+ * button at its default. Values are clamped so a corrupt file cannot place
+ * buttons off-screen. */
+void android_customise_load_layout(void)
+{
+    const char *path = android_controls_path();
+    if (!path)
+        return;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;   /* no saved layout: the PR #6 defaults stand */
+    int loaded = 0;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        char name[32];
+        float cx, cy, d;
+        if (sscanf(line, "%31s %f %f %f", name, &cx, &cy, &d) != 4)
+            continue;
+        int id = android_button_file_id(name);
+        if (id < 0)
+            continue;
+        if (cx < 0.0f) cx = 0.0f; else if (cx > 1.0f) cx = 1.0f;
+        if (cy < 0.0f) cy = 0.0f; else if (cy > 1.0f) cy = 1.0f;
+        if (d < 0.04f) d = 0.04f; else if (d > 0.20f) d = 0.20f;
+        android_buttons[id].cx = cx;
+        android_buttons[id].cy = cy;
+        android_buttons[id].d = d;
+        loaded++;
+    }
+    fclose(f);
+    if (loaded > 0)
+        rt_log("android: custom controls layout loaded (%d buttons) from %s", loaded, path);
+}
+
+/* Write the current layout (all customisable buttons) to the file. */
+static void android_customise_save_layout(void)
+{
+    const char *path = android_controls_path();
+    if (!path)
+        return;
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        rt_log("android: cannot save controls layout to %s", path);
+        return;
+    }
+    for (int i = 0; i < AB_COUNT; i++) {
+        const char *name = android_button_file_name(i);
+        if (!name)
+            continue;
+        fprintf(f, "%s %.3f %.3f %.3f\n", name, (double)android_buttons[i].cx,
+                (double)android_buttons[i].cy, (double)android_buttons[i].d);
+    }
+    fclose(f);
+    rt_log("android: custom controls layout saved to %s", path);
+}
+
+#define CUSTOMISE_LONG_PRESS_MS 600u   /* hold ~0.6 s to enter resize mode */
+#define CUSTOMISE_DRAG_PX 12.0f        /* move past this to count as a drag */
+static SDL_FingerID customise_finger = (SDL_FingerID)-1;  /* finger on a button */
+static int customise_finger_button = -1;
+static uint32_t customise_finger_down_ms;
+static float customise_finger_down_x, customise_finger_down_y;
+static int customise_dragging;    /* finger is dragging the button (move) */
+static int customise_resizing;    /* finger is dragging to resize */
+static SDL_FingerID customise_done_finger = (SDL_FingerID)-1;
+static AndroidButtonRect customise_done_rect;    /* "Done" pill, top-centre */
+static AndroidButtonRect customise_hint_rect;    /* hint text, below Done */
+
+/* Rects for the Done pill, the hint, and (while resizing) the handle. The
+ * Done pill is top-centre (0.5, 0.06); the hint sits below it (0.5, 0.13).
+ * The handle is a small ring at the resizing button's bottom-right corner. */
+static void android_customise_layout(void)
+{
+    int dw, dh;
+    platform_get_drawable_size(&dw, &dh);
+    if (dw <= 0 || dh <= 0) {
+        dw = 640;
+        dh = 480;
+    }
+    float px = (float)dh / 181.0f;   /* same glyph scale as bk_buttons */
+    /* "Done": 4 glyphs wide (btn_text_w = 4*4*px - px) plus a thin pad. */
+    float tw = 4.0f * 4.0f * px - px;
+    float w = tw + 2.0f * px, h = 5.0f * px + 2.0f * px;
+    customise_done_rect.w = w;
+    customise_done_rect.h = h;
+    customise_done_rect.x = 0.5f * (float)dw - w * 0.5f;
+    customise_done_rect.y = 0.06f * (float)dh - h * 0.5f;
+    customise_done_rect.cx = 0.5f * (float)dw;
+    customise_done_rect.cy = 0.06f * (float)dh;
+    /* Hint: "Drag to move. Hold to resize" (29 glyphs). Plain text, no pill. */
+    float hw = 29.0f * 4.0f * px - px;
+    customise_hint_rect.w = hw;
+    customise_hint_rect.h = 5.0f * px;
+    customise_hint_rect.x = 0.5f * (float)dw - hw * 0.5f;
+    customise_hint_rect.y = 0.13f * (float)dh - 2.5f * px;
+    customise_hint_rect.cx = 0.5f * (float)dw;
+    customise_hint_rect.cy = 0.13f * (float)dh;
+}
+
+/* Nearest-centre hit test over the 11 customisable buttons, ignoring the
+ * game's menu/gameplay state (in customise mode the buttons are always
+ * shown, even on the frame the pause menu is still popping). */
+static int android_customise_hit(float x, float y)
+{
+    int best = -1;
+    float best_d2 = 1e30f;
+    for (int i = 0; i < AB_COUNT; i++) {
+        if (i == AB_SKIP)
+            continue;
+        const AndroidButtonRect *r = &android_rects[i];
+        float padx = r->w * 0.10f, pady = r->h * 0.10f;
+        if (x < r->x - padx || x >= r->x + r->w + padx ||
+            y < r->y - pady || y >= r->y + r->h + pady)
+            continue;
+        float dx = x - (r->x + r->w * 0.5f), dy = y - (r->y + r->h * 0.5f);
+        float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = i;
+        }
+    }
+    return best;
+}
+
+/* Exit customise mode: save the layout, clear the flag, and re-open the
+ * pause menu (the entry popped it). The pause menu opens on an Escape tap
+ * in gameplay, so queue one -- platform_push_key is the same mechanism real
+ * keyboard input uses (handle_key_event), so the game sees a real Escape
+ * tap. Save on ANY exit (Done or Back) so work is not lost. */
+static void android_customise_exit(void)
+{
+    if (!g_customise_mode)
+        return;
+    android_customise_save_layout();
+    customise_finger = (SDL_FingerID)-1;
+    customise_finger_button = -1;
+    customise_dragging = 0;
+    customise_resizing = 0;
+    customise_done_finger = (SDL_FingerID)-1;
+    g_customise_mode = 0;
+    android_buttons_release_all();
+    platform_push_key(DIK_ESCAPE, 1);
+    platform_push_key(DIK_ESCAPE, 0);
+    rt_log("android: customise controls mode off (layout saved)");
+}
+
+/* Customise-mode touch (called from front_touch when g_customise_mode is 1,
+ * instead of the normal gameplay/menu branch). One finger at a time moves or
+ * resizes a button; the Done button exits. No game actions are triggered. */
+static void front_customise_touch(const TouchReport *t)
+{
+    int dw, dh;
+    platform_get_drawable_size(&dw, &dh);
+    if (dw <= 0 || dh <= 0) {
+        dw = 640;
+        dh = 480;
+    }
+    android_buttons_layout();
+    android_customise_layout();
+    uint32_t now = SDL_GetTicks();
+
+    /* The drag/resize finger, recognised by id (roles are decided once, at
+     * finger-down, like the gameplay roles in front_gameplay_touch). */
+    int drag_idx = -1, done_idx = -1;
+    for (int i = 0; i < t->n; i++) {
+        if (customise_finger != (SDL_FingerID)-1 && t->r[i].id == customise_finger)
+            drag_idx = i;
+        if (customise_done_finger != (SDL_FingerID)-1 && t->r[i].id == customise_done_finger)
+            done_idx = i;
+    }
+    if (customise_finger != (SDL_FingerID)-1) {
+        if (drag_idx < 0 || t->r[drag_idx].released) {
+            /* Finger lifted: keep the new position/size, save on drag-end. */
+            if (customise_dragging || customise_resizing)
+                android_customise_save_layout();
+            customise_finger = (SDL_FingerID)-1;
+            customise_finger_button = -1;
+            customise_dragging = 0;
+            customise_resizing = 0;
+        } else {
+            float fx = (float)t->r[drag_idx].x, fy = (float)t->r[drag_idx].y;
+            float moved = fabsf(fx - customise_finger_down_x) + fabsf(fy - customise_finger_down_y);
+            AndroidButtonDef *d = &android_buttons[customise_finger_button];
+            if (customise_resizing) {
+                /* Resizing: the button's diameter follows the
+                 * centre-to-finger distance (dragging the handle outward
+                 * grows it, inward shrinks it), clamped to 0.04..0.20. */
+                float cx = d->cx * (float)dw, cy = d->cy * (float)dh;
+                float dist = sqrtf((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy));
+                float nd = 2.0f * dist / (float)dh;
+                if (nd < 0.04f) nd = 0.04f;
+                if (nd > 0.20f) nd = 0.20f;
+                d->d = nd;
+            } else if (customise_dragging) {
+                /* Moving: the button's centre follows the finger. */
+                float ncx = fx / (float)dw, ncy = fy / (float)dh;
+                if (ncx < 0.0f) ncx = 0.0f; else if (ncx > 1.0f) ncx = 1.0f;
+                if (ncy < 0.0f) ncy = 0.0f; else if (ncy > 1.0f) ncy = 1.0f;
+                d->cx = ncx;
+                d->cy = ncy;
+            } else if (moved > CUSTOMISE_DRAG_PX) {
+                customise_dragging = 1;   /* past the tap slop: a drag */
+            } else if (now - customise_finger_down_ms >= CUSTOMISE_LONG_PRESS_MS) {
+                /* Held ~0.6 s without moving: resize mode (the handle
+                 * appears at the button's bottom-right corner). */
+                customise_resizing = 1;
+                rt_log("android: customise resize on button %d", customise_finger_button);
+            }
+        }
+    }
+    /* The Done finger: release on Done exits; a drag off it cancels. */
+    if (customise_done_finger != (SDL_FingerID)-1) {
+        if (done_idx < 0 || t->r[done_idx].released) {
+            int over = done_idx >= 0 &&
+                (float)t->r[done_idx].x >= customise_done_rect.x &&
+                (float)t->r[done_idx].x < customise_done_rect.x + customise_done_rect.w &&
+                (float)t->r[done_idx].y >= customise_done_rect.y &&
+                (float)t->r[done_idx].y < customise_done_rect.y + customise_done_rect.h;
+            customise_done_finger = (SDL_FingerID)-1;
+            if (over)
+                android_customise_exit();
+        }
+    }
+    /* New fingers: Done first, then a button. Only one drag finger at a
+     * time; extra fingers are ignored. */
+    for (int i = 0; i < t->n; i++) {
+        if (t->r[i].released)
+            continue;
+        SDL_FingerID id = t->r[i].id;
+        if ((customise_finger != (SDL_FingerID)-1 && id == customise_finger) ||
+            (customise_done_finger != (SDL_FingerID)-1 && id == customise_done_finger))
+            continue;
+        float fx = (float)t->r[i].x, fy = (float)t->r[i].y;
+        if (fx >= customise_done_rect.x && fx < customise_done_rect.x + customise_done_rect.w &&
+            fy >= customise_done_rect.y && fy < customise_done_rect.y + customise_done_rect.h) {
+            customise_done_finger = id;
+            continue;
+        }
+        if (customise_finger == (SDL_FingerID)-1) {
+            int hit = android_customise_hit(fx, fy);
+            if (hit >= 0) {
+                customise_finger = id;
+                customise_finger_button = hit;
+                customise_finger_down_ms = now;
+                customise_finger_down_x = fx;
+                customise_finger_down_y = fy;
+                customise_dragging = 0;
+                customise_resizing = 0;
+            }
+        }
+    }
+}
+
 /* Called once per presented frame (render_gl.c, next to the Vita's hook):
  * submit this frame's buttons to the renderer. Skip only during a cutscene,
  * Map only while the map computer is up (so it can be tapped to close it),
@@ -598,6 +918,52 @@ void platform_android_draw_overlays(void)
     }
     if (c.n > 0)
         render_onscreen_buttons(&c);
+    /* Customise mode: the Done pill, the hint, and (while resizing) the
+     * handle at the resizing button's bottom-right corner, in a second
+     * ButtonsCmd. The 11 gameplay buttons above are already submitted (the
+     * game is in gameplay with the pause menu popped, so they are visible);
+     * this adds the customise chrome on top. */
+    if (g_customise_mode) {
+        android_customise_layout();
+        ButtonsCmd d;
+        memset(&d, 0, sizeof(d));
+        OnscreenButton *b = &d.b[d.n++];
+        memset(b, 0, sizeof(*b));
+        b->x = customise_done_rect.x;
+        b->y = customise_done_rect.y;
+        b->w = customise_done_rect.w;
+        b->h = customise_done_rect.h;
+        b->style = 1;
+        b->pill = 1;
+        b->pressed = customise_done_finger != (SDL_FingerID)-1;
+        strncpy(b->text, "Done", sizeof(b->text) - 1);
+        b = &d.b[d.n++];
+        memset(b, 0, sizeof(*b));
+        b->x = customise_hint_rect.x;
+        b->y = customise_hint_rect.y;
+        b->w = customise_hint_rect.w;
+        b->h = customise_hint_rect.h;
+        b->style = 1;
+        strncpy(b->text, "Drag to move. Hold to resize", sizeof(b->text) - 1);
+        if (customise_resizing && customise_finger_button >= 0) {
+            const AndroidButtonRect *r = &android_rects[customise_finger_button];
+            int dw2, dh2;
+            platform_get_drawable_size(&dw2, &dh2);
+            if (dh2 <= 0)
+                dh2 = 480;
+            float hs = 0.030f * (float)dh2;
+            b = &d.b[d.n++];
+            memset(b, 0, sizeof(*b));
+            b->x = r->x + r->w - hs * 0.5f;
+            b->y = r->y + r->h - hs * 0.5f;
+            b->w = hs;
+            b->h = hs;
+            b->style = 1;
+            b->ring = 1;
+        }
+        if (d.n > 0)
+            render_onscreen_buttons(&d);
+    }
 }
 
 /* ---- touchscreen -------------------------------------------------------- */
@@ -1150,6 +1516,14 @@ static void front_touch(void)
         return;
     TouchReport t;
     touch_report_build(&t);
+    /* Customise Controls mode (PR #9): the buttons are dragged/resized
+     * here, never as game input. The game is in gameplay (the pause menu
+     * was popped by the entry's Click), so no mode computation is needed;
+     * every touch is swallowed by the customise branch. */
+    if (g_customise_mode) {
+        front_customise_touch(&t);
+        return;
+    }
     /* Mode: 0 = menus / map computer, 1 = gameplay, 2 = in-engine cutscene.
      * The cutscene shows only the Skip button (Escape); the computer shows
      * only Map (tap it to close the map); gameplay shows the full set. */
@@ -1353,6 +1727,17 @@ static void controller_close(void)
 static void handle_key_event(const SDL_Event *e)
 {
     int down = e->type == SDL_KEYDOWN;
+    /* Customise Controls mode (PR #9): Escape (hardware keyboard) or the
+     * Android Back button exits customise mode (saving the layout) and the
+     * key is swallowed -- it must not also pause/unpause the game. The Back
+     * button has no DIK mapping (platform_sdl_to_dik returns 0 for it), so
+     * it is recognised by scancode here. */
+    if (g_customise_mode && down && !e->key.repeat &&
+        (e->key.keysym.scancode == SDL_SCANCODE_ESCAPE ||
+         e->key.keysym.scancode == SDL_SCANCODE_AC_BACK)) {
+        android_customise_exit();
+        return;
+    }
     uint8_t dik = platform_sdl_to_dik(e->key.keysym.scancode);
     if (dik && !e->key.repeat) {
         g_key_state[dik] = down ? 0x80 : 0;

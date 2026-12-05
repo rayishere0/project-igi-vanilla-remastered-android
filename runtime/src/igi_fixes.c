@@ -1,6 +1,7 @@
 /* Game-specific behaviour fixes applied through entry hooks (rt_probe) that the
  * recompiler inserts into the functions listed in tools/recomp/gen.py GAME_HOOKS. */
 #include "igi_fixes.h"
+#include "android_customise.h"
 #include "igi_controls.h"
 #include "bench.h"
 #include "runtime.h"
@@ -411,7 +412,9 @@ void rt_probe(Ctx *c, uint32_t func)
         return;   /* frequent: kept out of the probe log */
     case 0x00402FF0u:
         vita_menu_probe(c, func, sp);
-        break;   /* once at start-up: register the Vita options script functions */
+        android_customise_probe(c, func, sp);
+        break;   /* once at start-up: register the Vita options script functions
+                  * and the Android_EnterCustomise script function */
     default:
         break;
     }

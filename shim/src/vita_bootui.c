@@ -452,10 +452,10 @@ void vita_bootui_run(uint32_t *framebuffer)
     memcpy(s_bg, s_screen, (size_t)FB_W * FB_H * 4);
 
     show_install_result();
-    if (vita_settings_update_check())
-        run_check();
-    else
-        rt_log("update: check off (update_check=0)");
+    /* PR #9: the Check for updates setting is gone (its Customize row was
+     * removed); the boot update check now always runs, which was its old
+     * default (update_check=1). */
+    run_check();
     hide();
 out:
     free(s_bg);

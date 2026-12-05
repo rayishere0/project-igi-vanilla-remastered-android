@@ -14,6 +14,12 @@
  * the .AFP files at its root. NULL before SDL is initialised. */
 const char *android_storage_path(void);
 
+/* Path of the custom touch-button layout file (<storage>/controls_layout.cfg,
+ * one line per button: "FIRE 0.867 0.758 0.133"). A separate file from
+ * igi.cfg, so a layout save never clobbers the settings. NULL before SDL is
+ * initialised. */
+const char *android_controls_path(void);
+
 /* Read <storage>/igi.cfg once. Safe to call again (a no-op after the first). */
 void android_settings_init(void);
 

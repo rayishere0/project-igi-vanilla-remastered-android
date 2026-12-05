@@ -769,16 +769,15 @@ static uint8_t *script_build(Ctxp *x, const Script *s, uint32_t *outlen)
 
 /* ---- the menu edit (mirrors build_menu.py) ------------------------------- */
 
-/* The rows of the Vita screen, in order. kind 0 = list, 1 = toggle. */
+/* The rows of the Vita screen, in order. kind 0 = list, 1 = toggle.
+ * PR #9: only Aspect, Touch aim, On-screen buttons and Look sensitivity
+ * remain (the Rear touchpad, Front touch, Performance overlay and Check
+ * for updates rows are removed). */
 static const struct { int toggle; const char *key; const char *fn; } ROWS[] = {
     { 0, "Aspect", "Aspect" },
     { 0, "TouchAim", "TouchAim" },
     { 1, "Buttons", "Buttons" },
-    { 0, "Rear", "Rear" },
-    { 1, "FrontTouch", "FrontTouch" },
     { 0, "Sensitivity", "Sensitivity" },
-    { 1, "Overlay", "Overlay" },
-    { 1, "UpdateCheck", "UpdateCheck" },
 };
 #define N_ROWS ((int)(sizeof(ROWS) / sizeof(ROWS[0])))
 #define VITA_SCREEN 980
@@ -1048,6 +1047,26 @@ static void add_entry(Ctxp *x, Node *rows_frame, const char *click)
     node_add(x, rows_frame, entry);
 }
 
+/* The "Customise Controls" entry (pause menu only): a MenuText that enters
+ * the touch-layout customise mode. Its Click calls the Android_EnterCustomise
+ * script function (which sets g_customise_mode and returns truthy) and then
+ * pops the pause menu, so the customise overlay opens over gameplay. The
+ * entry is idempotent: if a MenuText with this Click already exists, leave
+ * it (re-patching from .orig rebuilds it anyway). */
+static void add_customise_entry(Ctxp *x, Node *rows_frame)
+{
+    static const char *click = "Android_EnterCustomise() && MenuManager_PopScreen(TRUE)";
+    for (int i = 0; i < rows_frame->nargs; i++) {
+        Node *kid = rows_frame->args[i];
+        if (!node_is_call(kid, "Task_New") || kid->nargs <= 6)
+            continue;
+        if (arg_is_str(kid, 6, click))
+            return;   /* already there */
+    }
+    Node *entry = menutext(x, "Customise Controls", "Customise Controls", "font3.fnt", 2, click, "");
+    node_add(x, rows_frame, entry);
+}
+
 /* True if any MenuText in the tree has the given text key (arg index 3). */
 static int find_menutext_key(const Node *n, const char *key)
 {
@@ -1107,6 +1126,12 @@ static int patch_script(Ctxp *x, Script *s, int is_main)
     const char *entry_click = is_main ? afmt(x, "MenuManager_RequestScreen(%d, FALSE)", VITA_SCREEN)
                                       : afmt(x, "MenuManager_PushScreen(%d)\n", VITA_SCREEN);
     add_entry(x, frame, entry_click);
+
+    /* Pause menu only: the "Customise Controls" entry, alongside Resume /
+     * Options / Quit (and the "Customize" entry above). It is NOT added to
+     * the main menu. */
+    if (!is_main)
+        add_customise_entry(x, frame);
 
     Node *screen980 = (Node *)script_find_screen(s, VITA_SCREEN);
     if (!screen980) {
@@ -1194,7 +1219,14 @@ static void patch_file(const char *name, int is_main)
      * the menu file is written at most once, like igi_controls.c's
      * backup_config, not on every launch. A file an earlier build patched
      * as "Vita" (screen present, entry still "Vita") is NOT done: it is
-     * re-patched below, from the .orig backup when one exists. */
+     * re-patched below, from the .orig backup when one exists. The pause
+     * menu (is_main == 0) must ALSO carry the "Customise Controls" entry
+     * (PR #9); a file missing it is re-patched from .orig the same way.
+     * PR #9 also shrank screen 980 from 8 rows to 4: a file whose screen
+     * still carries a removed row (e.g. "Vita_Rear") is NOT done either --
+     * it is re-patched from .orig so the screen is rebuilt with 4 rows.
+     * (A patched file whose .orig is missing keeps its old screen; that
+     * case needs a fresh install to pick up the 4-row screen.) */
     uint32_t live_len = 0;
     uint8_t *live = read_file(path, &live_len);
     if (!live)
@@ -1205,7 +1237,9 @@ static void patch_file(const char *name, int is_main)
         Script s0;
         int done_already = script_parse(&x0, live, live_len, &s0) && !x0.failed &&
                            script_find_screen(&s0, VITA_SCREEN) &&
-                           script_has_menutext_key(&s0, "Customize");
+                           script_has_menutext_key(&s0, "Customize") &&
+                           (is_main || script_has_menutext_key(&s0, "Customise Controls")) &&
+                           !script_has_menutext_key(&s0, "Vita_Rear");
         script_dispose(&s0);
         arena_free(&a0);
         if (done_already) {

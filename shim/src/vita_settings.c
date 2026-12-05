@@ -60,14 +60,6 @@ static const Choice onoff_choices[] = {
     { "1", { "On",  "Lig."  } },
 };
 
-/* Rear touchpad has three choices but is stored in two keys (rear_touch +
- * rear_zones); the file strings here are only placeholders (handled specially). */
-static const Choice rear_choices[] = {
-    { "zoom", { "Zoom",    "Zoom"     } },
-    { "4",    { "4 zones", "4 zonas"  } },
-    { "off",  { "Off",     "Desl."    } },
-};
-
 /* ---- the settings table ---- */
 
 typedef struct SettingDef {
@@ -87,21 +79,9 @@ static const SettingDef defs[VS_COUNT] = {
     [VS_ONSCREEN_BUTTONS] = {
         { "On-screen buttons", "Bot\xF5\x65s na tela" },
         onoff_choices, 2, 0 },
-    [VS_REAR] = {
-        { "Rear touchpad", "Touch traseiro" },
-        rear_choices, 3, 0 },
-    [VS_FRONT_TOUCH] = {
-        { "Front touch", "Toque frontal" },
-        onoff_choices, 2, 1 },
     [VS_SENSITIVITY] = {
         { "Look sensitivity", "Sensib. da mira" },
         sens_choices, 5, SENS_DEFAULT },
-    [VS_OVERLAY] = {
-        { "Performance overlay", "Painel de desempenho" },
-        onoff_choices, 2, 0 },
-    [VS_UPDATE_CHECK] = {
-        { "Check for updates", "Buscar atualiza\xE7\xF5\x65s" },
-        onoff_choices, 2, 1 },
 };
 
 /* ---- igi.cfg path ---- */
@@ -143,14 +123,6 @@ static int choice_of(const SettingDef *d, const char *val)
     return -1;
 }
 
-/* Rear touchpad is two keys: decide its choice from rear_touch + rear_zones. */
-static int rear_choice(int rear_touch_on, int rear_zones)
-{
-    if (!rear_touch_on)
-        return 2;             /* off */
-    return rear_zones == 4 ? 1 : 0;   /* 4 zones, else zoom (2 zones) */
-}
-
 static int clampi(int v, int lo, int hi)
 {
     return v < lo ? lo : v > hi ? hi : v;
@@ -164,7 +136,6 @@ void vita_settings_init(void)
     for (int i = 0; i < VS_COUNT; i++)
         s_value[i] = defs[i].def;
 
-    int rear_touch_on = 1, rear_zones = 2, have_rear = 0;
     FILE *f = fopen(cfg_path(), "r");
     if (f) {
         char line[512];
@@ -181,14 +152,6 @@ void vita_settings_init(void)
                     s_value[VS_TOUCH_MODE] = c;
             } else if ((v = line_value(line, "onscreen_buttons"))) {
                 s_value[VS_ONSCREEN_BUTTONS] = v[0] != '0';
-            } else if ((v = line_value(line, "front_touch"))) {
-                s_value[VS_FRONT_TOUCH] = v[0] != '0';
-            } else if ((v = line_value(line, "rear_touch"))) {
-                rear_touch_on = v[0] != '0';
-                have_rear = 1;
-            } else if ((v = line_value(line, "rear_zones"))) {
-                rear_zones = v[0] == '4' ? 4 : 2;
-                have_rear = 1;
             } else if ((v = line_value(line, "stick_sensitivity"))) {
                 float m = strtof(v, NULL);
                 /* Nearest step; keeps a hand-written value within range. */
@@ -204,22 +167,16 @@ void vita_settings_init(void)
                     }
                 }
                 s_value[VS_SENSITIVITY] = best;
-            } else if ((v = line_value(line, "overlay"))) {
-                s_value[VS_OVERLAY] = v[0] != '0';
-            } else if ((v = line_value(line, "update_check"))) {
-                s_value[VS_UPDATE_CHECK] = v[0] != '0';
             }
         }
         fclose(f);
     }
-    if (have_rear)
-        s_value[VS_REAR] = rear_choice(rear_touch_on, rear_zones);
     for (int i = 0; i < VS_COUNT; i++)
         s_value[i] = clampi(s_value[i], 0, defs[i].count - 1);
-    rt_log("settings: aspect=%s touch=%s osb=%d rear=%s front=%d sens=%s overlay=%d update=%d",
+    rt_log("settings: aspect=%s touch=%s osb=%d sens=%s",
            aspect_choices[s_value[VS_ASPECT]].file, touch_choices[s_value[VS_TOUCH_MODE]].file,
-           s_value[VS_ONSCREEN_BUTTONS], rear_choices[s_value[VS_REAR]].file, s_value[VS_FRONT_TOUCH],
-           sens_choices[s_value[VS_SENSITIVITY]].file, s_value[VS_OVERLAY], s_value[VS_UPDATE_CHECK]);
+           s_value[VS_ONSCREEN_BUTTONS],
+           sens_choices[s_value[VS_SENSITIVITY]].file);
 }
 
 /* ---- typed getters ---- */
@@ -233,11 +190,6 @@ static int get(VitaSetting s)
 int vita_settings_aspect_keep(void) { return get(VS_ASPECT) == 1; }
 int vita_settings_touch_mode(void) { return get(VS_TOUCH_MODE) == 1 ? PAD_TOUCH_SPLIT : PAD_TOUCH_DRAG; }
 int vita_settings_onscreen_buttons(void) { return get(VS_ONSCREEN_BUTTONS); }
-int vita_settings_front_touch(void) { return get(VS_FRONT_TOUCH); }
-int vita_settings_rear_touch(void) { return get(VS_REAR) != 2; }
-int vita_settings_rear_zones(void) { return get(VS_REAR) == 1 ? 4 : 2; }
-int vita_settings_overlay(void) { return get(VS_OVERLAY); }
-int vita_settings_update_check(void) { return get(VS_UPDATE_CHECK); }
 
 float vita_settings_stick_sensitivity(void)
 {
@@ -297,17 +249,13 @@ static void apply(VitaSetting s)
 {
     switch (s) {
     case VS_ASPECT:
-    case VS_OVERLAY:
         render_apply_settings();
         break;
     case VS_TOUCH_MODE:
     case VS_ONSCREEN_BUTTONS:
-    case VS_REAR:
-    case VS_FRONT_TOUCH:
     case VS_SENSITIVITY:
         platform_vita_apply_settings();
         break;
-    case VS_UPDATE_CHECK:   /* read once at start-up; only the file matters */
     default:
         break;
     }
@@ -315,8 +263,7 @@ static void apply(VitaSetting s)
 
 /* ---- write-back ---- */
 
-/* The igi.cfg key(s) a setting owns and the value text to write for a choice.
- * Rear touchpad owns two keys, so this fills up to two (key,value) pairs. */
+/* The igi.cfg key a setting owns and the value text to write for a choice. */
 typedef struct KV {
     const char *key, *val;
 } KV;
@@ -327,24 +274,19 @@ static int setting_keys(VitaSetting s, int choice, KV out[2])
     case VS_ASPECT:           out[0] = (KV){ "aspect", aspect_choices[choice].file }; return 1;
     case VS_TOUCH_MODE:       out[0] = (KV){ "touch_mode", touch_choices[choice].file }; return 1;
     case VS_ONSCREEN_BUTTONS: out[0] = (KV){ "onscreen_buttons", onoff_choices[choice].file }; return 1;
-    case VS_FRONT_TOUCH:      out[0] = (KV){ "front_touch", onoff_choices[choice].file }; return 1;
     case VS_SENSITIVITY:      out[0] = (KV){ "stick_sensitivity", sens_choices[choice].file }; return 1;
-    case VS_OVERLAY:          out[0] = (KV){ "overlay", onoff_choices[choice].file }; return 1;
-    case VS_UPDATE_CHECK:     out[0] = (KV){ "update_check", onoff_choices[choice].file }; return 1;
-    case VS_REAR:
-        /* zoom -> rear_touch=1 rear_zones=2; 4 zones -> =1 =4; off -> rear_touch=0 (zones kept). */
-        out[0] = (KV){ "rear_touch", choice == 2 ? "0" : "1" };
-        out[1] = (KV){ "rear_zones", choice == 1 ? "4" : "2" };
-        return choice == 2 ? 1 : 2;   /* off only rewrites rear_touch */
     default:
         return 0;
     }
 }
 
-/* All igi.cfg keys the module owns (used to drop stale lines on write). */
+/* All igi.cfg keys the module owns (used to drop stale lines on write).
+ * The removed settings' keys (front_touch, rear_touch, rear_zones, overlay,
+ * update_check) are no longer owned: a hand-edited igi.cfg that still has
+ * them keeps them as unknown lines (inert -- nothing reads them). */
 static const char *const owned_keys[] = {
-    "aspect", "touch_mode", "onscreen_buttons", "front_touch", "rear_touch", "rear_zones",
-    "stick_sensitivity", "overlay", "update_check",
+    "aspect", "touch_mode", "onscreen_buttons",
+    "stick_sensitivity",
 };
 #define N_OWNED (int)(sizeof(owned_keys) / sizeof(owned_keys[0]))
 
