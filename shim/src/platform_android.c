@@ -146,11 +146,12 @@ void platform_create_window(int w, int h, const char *title)
     (void)title;
     if (window)
         return;
-    /* Fullscreen at the display's native size; the game image is letterboxed
-     * into it by the renderer (FrameParams vp_*), so the window never has to
-     * match the game's back-buffer resolution. */
+    /* Use Android's desktop mode rather than the current SDL display mode.
+     * The latter can report the game's old 640x480 mode on Android, which
+     * creates a 4:3 fullscreen surface and makes Android pillarbox the whole
+     * activity on wide phones. */
     SDL_DisplayMode dm;
-    if (SDL_GetCurrentDisplayMode(0, &dm) != 0) {
+    if (SDL_GetDesktopDisplayMode(0, &dm) != 0) {
         dm.w = w;
         dm.h = h;
     }
@@ -160,9 +161,13 @@ void platform_create_window(int w, int h, const char *title)
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     window = SDL_CreateWindow("Project IGI", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, dm.w, dm.h,
-                              SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI);
+                              SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI);
     if (!window)
         rt_fatal(NULL, "SDL_CreateWindow: %s", SDL_GetError());
+    int ww = 0, wh = 0, dw = 0, dh = 0;
+    SDL_GetWindowSize(window, &ww, &wh);
+    SDL_GL_GetDrawableSize(window, &dw, &dh);
+    rt_log("android: desktop mode %dx%d, window %dx%d, drawable %dx%d", dm.w, dm.h, ww, wh, dw, dh);
     mode_w = w;
     mode_h = h;
 }
@@ -276,36 +281,22 @@ void platform_capture_mouse(int on)
 
 /* ---- mouse -------------------------------------------------------------- */
 
-/* Drawable (screen) pixels -> game resolution, through the 2D rect the
- * menu is drawn in (the renderer's centred aspect-preserving rect inside
- * the viewport; full screen when the first frame has not been presented
- * yet). The menu is drawn in that rect, NOT in the full drawable, so a
- * tap must be mapped through it: mapping through the full drawable put
- * the target up to 128 game pixels off at the left/right edges on a
- * 2400x1080 screen (the rect starts 480 drawable pixels in), and the
- * closed-loop seek then converged the cursor onto the wrong point -- the
- * tap landed on a neighbouring item or empty space. That was the whole
- * of PR #5's remaining clicking error. */
+/* Drawable pixels -> the game's logical menu coordinates. The menu and
+ * cursor are drawn in the centered 4:3 UI rect inside the phone's full
+ * drawable, so use that same rect for hit tests and cursor seeking. */
 static void to_game(int dx, int dy, int32_t *gx, int32_t *gy)
 {
     int dw, dh;
     platform_get_drawable_size(&dw, &dh);
     int vx = 0, vy = 0, vw = dw, vh = dh;
     render_backend_viewport(&vx, &vy, &vw, &vh);
+    /* The renderer tracks the complete Android drawable. If its viewport
+     * has not been published yet, use that same full-surface rectangle. */
     if (vw <= 0 || vh <= 0) {
+        vx = 0;
+        vy = 0;
         vw = dw;
         vh = dh;
-        vx = vy = 0;
-    }
-    /* The backend viewport is set by the render thread and can lag a frame
-     * behind a mode change. In the default widescreen mode the game image
-     * IS the full drawable, so a backend rect that is not full-screen is
-     * stale (the old pillarbox) -- using it would shift every tap by the
-     * old bars' offset. Trust the full drawable instead. */
-    if (!android_settings_aspect_keep() && (vw != dw || vh != dh)) {
-        vw = dw;
-        vh = dh;
-        vx = vy = 0;
     }
     /* The 2D rect inside that viewport (GL coords, y up); to_game works in
      * drawable coords (y down), so its top edge is dh - (ry + rh). */
@@ -327,6 +318,24 @@ static void to_game(int dx, int dy, int32_t *gx, int32_t *gy)
 static void post_mouse_move(void)
 {
     user32_post_message(0x0200, 0, ((uint32_t)g_mouse.y << 16) | ((uint32_t)g_mouse.x & 0xFFFFu));
+}
+
+/* SDL mouse events use window coordinates, while finger events above are
+ * normalized to the drawable. Convert mice to the same drawable space before
+ * applying the viewport/UI transform (important on HiDPI Android). */
+static void mouse_to_drawable(int wx, int wy, int *dx, int *dy)
+{
+    int ww = 0, wh = 0, dw = 0, dh = 0;
+    if (window)
+        SDL_GetWindowSize(window, &ww, &wh);
+    platform_get_drawable_size(&dw, &dh);
+    if (ww <= 0 || wh <= 0) {
+        *dx = wx;
+        *dy = wy;
+        return;
+    }
+    *dx = (int)((int64_t)wx * dw / ww);
+    *dy = (int)((int64_t)wy * dh / wh);
 }
 
 /* Relative mouse motion (looking), the cursor kept on the screen. */
@@ -479,7 +488,9 @@ static int android_button_hit(float x, float y)
         if (!android_button_visible(i))
             continue;
         const AndroidButtonRect *r = &android_rects[i];
-        if (x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h)
+        float padx = r->w * 0.10f, pady = r->h * 0.10f;
+        if (x >= r->x - padx && x < r->x + r->w + padx &&
+            y >= r->y - pady && y < r->y + r->h + pady)
             return i;
     }
     return -1;
@@ -605,26 +616,31 @@ void platform_android_draw_overlays(void)
 /* Sizes as fractions of the drawable, so the feel is the same on any screen
  * (the Vita's constants are for its 960x544 drawable: TAP_MOVE 24 panel
  * units on a 1920 panel, STICK_RADIUS 90 px). */
-#define TAP_MOVE_FRAC 0.0125f    /* a touch moving less than this is a tap */
-#define TAP_FRAMES 20            /* ... and lasting at most this many polls */
-#define TAP_CLICK_HOLD 4         /* input polls a tap click is held down */
+#define TAP_MOVE_FRAC 0.05f      /* tolerate normal finger movement on a tap */
+#define TAP_FRAMES 60            /* accept a press lasting up to about a second */
+#define TAP_CLICK_HOLD 8         /* keep the synthesized click down for several polls */
 #define STICK_RADIUS_FRAC 0.094f /* drawable width for full stick deflection */
 #define STICK_DEADZONE_FRAC 0.038f
 
 typedef struct AndroidFinger {
     SDL_FingerID id;
     float x, y;      /* drawable pixels */
+    float down_x, down_y;
     int active;
+    int released;    /* keep a same-poll tap visible for one input frame */
 } AndroidFinger;
 
 #define MAX_FINGERS 8
 static AndroidFinger fingers[MAX_FINGERS];
+static int touch_menu_tap_pending, touch_menu_tap_x, touch_menu_tap_y;
+static int touch_skip_release_click;
 
 typedef struct TouchReport {
     int n;
     struct {
         SDL_FingerID id;
         int x, y;    /* drawable pixels */
+        int released;
     } r[MAX_FINGERS];
 } TouchReport;
 
@@ -640,6 +656,7 @@ static void touch_report_build(TouchReport *t)
         t->r[t->n].id = fingers[i].id;
         t->r[t->n].x = (int)fingers[i].x;
         t->r[t->n].y = (int)fingers[i].y;
+        t->r[t->n].released = fingers[i].released;
         t->n++;
     }
 }
@@ -652,6 +669,11 @@ static void touch_finger_down(SDL_FingerID id, float nx, float ny)
         if (fingers[i].active && fingers[i].id == id) {
             fingers[i].x = nx * dw;
             fingers[i].y = ny * dh;
+            if (fingers[i].released) {
+                fingers[i].down_x = fingers[i].x;
+                fingers[i].down_y = fingers[i].y;
+            }
+            fingers[i].released = 0;
             return;
         }
     }
@@ -661,6 +683,9 @@ static void touch_finger_down(SDL_FingerID id, float nx, float ny)
             fingers[i].id = id;
             fingers[i].x = nx * dw;
             fingers[i].y = ny * dh;
+            fingers[i].down_x = fingers[i].x;
+            fingers[i].down_y = fingers[i].y;
+            fingers[i].released = 0;
             return;
         }
     }
@@ -669,8 +694,22 @@ static void touch_finger_down(SDL_FingerID id, float nx, float ny)
 static void touch_finger_up(SDL_FingerID id)
 {
     for (int i = 0; i < MAX_FINGERS; i++)
-        if (fingers[i].active && fingers[i].id == id)
-            fingers[i].active = 0;
+        if (fingers[i].active && fingers[i].id == id) {
+            /* SDL can deliver DOWN and UP in the same event-pump iteration.
+             * Keep the final point for front_touch() so a quick menu tap is
+             * not lost just because the game loop did not poll between them. */
+            int dw, dh;
+            int32_t cx, cy;
+            platform_get_drawable_size(&dw, &dh);
+            float moved = fabsf(fingers[i].x - fingers[i].down_x) + fabsf(fingers[i].y - fingers[i].down_y);
+            if (moved <= fmaxf(8.0f, TAP_MOVE_FRAC * dw) && igi_menu_cursor(&cx, &cy)) {
+                touch_menu_tap_pending = 1;
+                touch_menu_tap_x = (int)fingers[i].x;
+                touch_menu_tap_y = (int)fingers[i].y;
+            }
+            fingers[i].released = 1;
+            return;
+        }
 }
 
 /* Aim scale: a drag across the full width gives about 960 mouse counts
@@ -686,8 +725,11 @@ static float touch_look_scale(void)
 enum FrontMode { FRONT_LOOK, FRONT_MENU, FRONT_COMPUTER };
 
 static int tap_click;   /* > 0: a tap click is held, released after this many polls */
-static int menu_active, menu_clicking, menu_last_x, menu_last_y, menu_moved, menu_frames;
+static int menu_active, menu_clicking, menu_last_x, menu_last_y, menu_origin_x, menu_origin_y;
+static int menu_moved, menu_frames;
 static float menu_acc_x, menu_acc_y;
+static uint8_t menu_arrow_key;
+static unsigned menu_arrow_key_frames;
 /* OpenIGI Pointer: the finger IS the pointer. A tap's click is deferred
  * until the cursor has actually arrived on the tapped point (a one-shot
  * snap undershoots -- the menu scales the motion it reads -- and the
@@ -708,25 +750,6 @@ static void front_menu_reset(void)
     menu_acc_x = menu_acc_y = 0.0f;
     menu_click_pending = menu_click_wait = 0;
     menu_seek_posted = 0;
-}
-
-/* Press the live widget under a tap point (game coords), if any. Returns 1
- * if a widget was pressed. The widget rects are the game's own clickable
- * areas (igi_menu_widgets), so this is exact -- it needs no pixel-perfect
- * cursor and cannot land on the wrong item. The D-pad presses widgets
- * this way (the -7 command field); the tap does the same. */
-static int menu_tap_activate(int32_t gx, int32_t gy)
-{
-    IgiMenuWidget v[64];
-    int focus = -1;
-    int n = igi_menu_widgets(v, 64, &focus);
-    for (int i = 0; i < n; i++) {
-        if (gx >= v[i].x && gx < v[i].x + v[i].w && gy >= v[i].y && gy < v[i].y + v[i].h) {
-            igi_menu_activate_widget(v[i].widget);
-            return 1;
-        }
-    }
-    return 0;
 }
 
 /* One closed-loop step steering the menu cursor toward (gx, gy) in game
@@ -775,6 +798,66 @@ static int menu_seek_step(int32_t gx, int32_t gy)
     return 0;
 }
 
+/* Activate a focusable menu widget by the finger's mapped game coordinates.
+ * Driving it through the game's command field avoids depending on a synthetic
+ * mouse message being consumed in the same frame as the final cursor step.
+ * Scroll lists and other non-widget menu areas still use the mouse path below. */
+static int touch_activate_menu_widget(int32_t gx, int32_t gy)
+{
+    /* A finger's contact point is much less precise than a mouse cursor. The
+     * menu UI is also drawn on a 4:3 logical surface before it is placed on a
+     * wide Android drawable, so use a generous distance around each live
+     * widget and let the nearest widget own the tap. */
+    const int32_t margin = 64;
+    IgiMenuWidget widgets[32];
+    int focus = -1;
+    int n = igi_menu_widgets(widgets, (int)(sizeof(widgets) / sizeof(widgets[0])), &focus);
+    (void)focus;
+    int best = -1;
+    int64_t best_d2 = INT64_MAX;
+    for (int i = 0; i < n; i++) {
+        const IgiMenuWidget *w = &widgets[i];
+        int32_t dx = gx < w->x ? w->x - gx : gx >= w->x + w->w ? gx - (w->x + w->w - 1) : 0;
+        int32_t dy = gy < w->y ? w->y - gy : gy >= w->y + w->h ? gy - (w->y + w->h - 1) : 0;
+        int64_t d2 = (int64_t)dx * dx + (int64_t)dy * dy;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = i;
+        }
+    }
+    /* Make the full visual control forgiving, including small menu labels and
+     * the slim arrow affordances on value rows. */
+    if (best >= 0 && best_d2 <= (int64_t)margin * margin) {
+        const IgiMenuWidget *w = &widgets[best];
+        /* The arrow selectors are wide option rows with arrow glyphs at both
+         * ends. Main-menu buttons can also be 120 px wide (Play Project IGI
+         * is exactly that size), so treating every wide widget as a selector
+         * swallowed button taps and emitted a direction key instead. Only
+         * route taps in the end zones of genuinely wide rows to the arrows;
+         * taps on ordinary buttons, including Play, activate the widget. */
+        int arrow_zone = w->w / 4;
+        if (arrow_zone > 40)
+            arrow_zone = 40;
+        if (arrow_zone < 24)
+            arrow_zone = 24;
+        int arrow_left = w->w >= 160 && gx >= w->x - 16 && gx < w->x + arrow_zone;
+        int arrow_right = w->w >= 160 && gx >= w->x + w->w - arrow_zone && gx < w->x + w->w + 16;
+        if ((arrow_left || arrow_right) && gy >= w->y - margin && gy < w->y + w->h + margin) {
+            uint8_t key = arrow_left ? 0xCB : 0xCD; /* DIK_LEFT / DIK_RIGHT */
+            if (menu_arrow_key && menu_arrow_key != key)
+                platform_key(menu_arrow_key, 0);
+            if (menu_arrow_key != key)
+                platform_key(key, 1);
+            menu_arrow_key = key;
+            menu_arrow_key_frames = 0;
+            return 1;
+        }
+        igi_menu_activate_widget(widgets[best].widget);
+        return 1;
+    }
+    return 0;
+}
+
 static void front_menu_touch(const TouchReport *t, int computer)
 {
     int dw, dh;
@@ -782,7 +865,9 @@ static void front_menu_touch(const TouchReport *t, int computer)
     int tap_move = (int)(TAP_MOVE_FRAC * dw);
     if (tap_move < 8)
         tap_move = 8;
-    int down = t->n > 0;
+    int down = 0;
+    for (int i = 0; i < t->n; i++)
+        down |= !t->r[i].released;
     if (!down) {
         if (menu_clicking)
             pad_mouse_button(0, 0);
@@ -793,20 +878,23 @@ static void front_menu_touch(const TouchReport *t, int computer)
          * in front_touch via menu_click_pending). No click while the
          * controls screen waits for a key -- it would bind the mouse
          * button, which the pad does not have in play. */
-        if (menu_active && !menu_clicking && !tap_click && menu_moved <= tap_move &&
+        if (!touch_skip_release_click && menu_active && !menu_clicking && !tap_click && menu_moved <= tap_move &&
             menu_frames <= TAP_FRAMES && (computer ? igi_computer_active() : !pad_capturing_key())) {
             int32_t gx, gy;
             to_game(menu_last_x, menu_last_y, &gx, &gy);
-            /* Exact tap: on a real menu, if the tap point is inside a live
-             * widget, press that widget directly (menu_tap_activate) -- no
-             * cursor steering, so a tap on a small button cannot land on
-             * its neighbour. Otherwise steer the cursor there and click
-             * once it arrives (deferred if it is still travelling). The
-             * map computer keeps the old path: its tabs are clicked with
-             * its own cursor, not with widget activation. */
-            if (!computer && menu_tap_activate(gx, gy)) {
-                /* pressed; nothing more to do */
-            } else if (menu_seek_step(gx, gy)) {
+            /* Menus' small buttons (OK, Cancel, Resume, etc.) are more
+             * reliable when activated by their live widget rectangle than by
+             * a queued mouse-up at the last interpolated cursor position. */
+            if (!computer && touch_activate_menu_widget(gx, gy)) {
+                menu_active = menu_clicking = 0;
+                menu_click_pending = 0;
+                menu_seek_posted = 0;
+                return;
+            }
+            /* Menus use a relative DirectInput cursor, not the finger's
+             * absolute point. Converge the game cursor on the touch point and
+             * click only after the guest reports arrival. */
+            if (menu_seek_step(gx, gy)) {
                 pad_mouse_button(0, 1);
                 tap_click = TAP_CLICK_HOLD;
             } else {
@@ -816,6 +904,7 @@ static void front_menu_touch(const TouchReport *t, int computer)
                 menu_click_wait = 0;
             }
         }
+        touch_skip_release_click = 0;
         menu_active = menu_clicking = 0;
         return;
     }
@@ -824,6 +913,8 @@ static void front_menu_touch(const TouchReport *t, int computer)
         menu_active = 1;
         menu_last_x = x;
         menu_last_y = y;
+        menu_origin_x = x;
+        menu_origin_y = y;
         menu_moved = menu_frames = 0;
         menu_acc_x = menu_acc_y = 0.0f;
         menu_click_pending = 0;   /* a new touch supersedes a deferred tap */
@@ -840,8 +931,10 @@ static void front_menu_touch(const TouchReport *t, int computer)
          * nothing after PR #4 disabled SDL touch-to-mouse. The half-gap
          * correction converges in a few polls without oscillating. */
         menu_frames++;
-        int dpx = x - menu_last_x, dpy = y - menu_last_y;
-        menu_moved += (dpx < 0 ? -dpx : dpx) + (dpy < 0 ? -dpy : dpy);
+        int dpx = x - menu_origin_x, dpy = y - menu_origin_y;
+        if (dpx < 0) dpx = -dpx;
+        if (dpy < 0) dpy = -dpy;
+        menu_moved = dpx + dpy;
         int32_t gx, gy;
         to_game(x, y, &gx, &gy);
         menu_seek_step(gx, gy);
@@ -1063,6 +1156,22 @@ static void front_gameplay_touch(const TouchReport *t)
     }
 }
 
+/* Motion never creates a finger. In particular, ignore any late motion that
+ * SDL delivers after UP so it cannot resurrect a released tap as a stuck
+ * active finger. */
+static void touch_finger_motion(SDL_FingerID id, float nx, float ny)
+{
+    int dw, dh;
+    platform_get_drawable_size(&dw, &dh);
+    for (int i = 0; i < MAX_FINGERS; i++) {
+        if (fingers[i].active && !fingers[i].released && fingers[i].id == id) {
+            fingers[i].x = nx * dw;
+            fingers[i].y = ny * dh;
+            return;
+        }
+    }
+}
+
 static void front_touch(void)
 {
     /* Release a held tap click once the game has had polls to see it. */
@@ -1076,10 +1185,15 @@ static void front_touch(void)
      * The cutscene shows only the Skip button (Escape); the computer shows
      * only Map (tap it to close the map); gameplay shows the full set. */
     int computer = igi_computer_active();
+    int32_t menu_cursor_x = 0, menu_cursor_y = 0;
+    int menu_open = !computer && igi_menu_cursor(&menu_cursor_x, &menu_cursor_y);
     int mode;
     if (onscreen_buttons_on && igi_ui_state() == AND_UI_CUTSCENE)
         mode = 2;
-    else if (!computer && pad_in_gameplay())
+    /* Pausing does not change the guest's gameplay state. When a menu window
+     * is open over gameplay (pause/options/mission dialogs), route touch to
+     * its click path instead of treating it as camera aim. */
+    else if (!computer && pad_in_gameplay() && !menu_open)
         mode = 1;
     else
         mode = 0;
@@ -1109,6 +1223,7 @@ static void front_touch(void)
         return;
     }
     if (mode == 1) {
+        touch_menu_tap_pending = 0;
         front_gameplay_touch(&t);
         return;
     }
@@ -1116,6 +1231,7 @@ static void front_touch(void)
      * button closes the map (MapComputer) instead of working the trackpad;
      * the touch is swallowed while it is held. */
     if (onscreen_buttons_on && computer) {
+        touch_menu_tap_pending = 0;
         android_buttons_layout();
         int on_map = 0;
         for (int i = 0; i < t.n; i++) {
@@ -1127,6 +1243,28 @@ static void front_touch(void)
         android_button_set(AB_MAP, on_map);
         if (on_map)
             return;
+    }
+    /* SDL may deliver a complete tap between two game polls. Capture the
+     * release in the event handler and consume it here so widget activation
+     * does not depend on the old finger being visible for an extra frame. */
+    if (mode == 0 && !computer && touch_menu_tap_pending) {
+        int32_t gx, gy;
+        to_game(touch_menu_tap_x, touch_menu_tap_y, &gx, &gy);
+        touch_menu_tap_pending = 0;
+        menu_active = menu_clicking = 0;
+        if (!pad_capturing_key() && touch_activate_menu_widget(gx, gy)) {
+            menu_click_pending = 0;
+            menu_seek_posted = 0;
+            /* The same finger-up remains in TouchReport for one poll. Do not
+             * activate it again through front_menu_touch's release path. */
+            touch_skip_release_click = 1;
+        } else if (!pad_capturing_key()) {
+            menu_click_pending = 1;
+            menu_click_x = gx;
+            menu_click_y = gy;
+            menu_click_wait = 0;
+            menu_seek_posted = 0;
+        }
     }
     /* A deferred tap click (the finger lifted before the cursor arrived
      * on the tapped point): keep steering to the tap point and fire the
@@ -1307,9 +1445,21 @@ static void handle_event(const SDL_Event *e)
                 user32_post_message(0x0102, *p, 1);
         break;
     case SDL_MOUSEMOTION:
-        g_mouse.dx += e->motion.xrel;
-        g_mouse.dy += e->motion.yrel;
-        to_game(e->motion.x, e->motion.y, &g_mouse.x, &g_mouse.y);
+        {
+            int dx, dy, dw, dh, ww, wh;
+            mouse_to_drawable(e->motion.x, e->motion.y, &dx, &dy);
+            g_mouse.dx += e->motion.xrel;
+            g_mouse.dy += e->motion.yrel;
+            if (window) {
+                SDL_GetWindowSize(window, &ww, &wh);
+                platform_get_drawable_size(&dw, &dh);
+                if (ww > 0 && wh > 0) {
+                    g_mouse.dx += (int)((int64_t)e->motion.xrel * dw / ww) - e->motion.xrel;
+                    g_mouse.dy += (int)((int64_t)e->motion.yrel * dh / wh) - e->motion.yrel;
+                }
+            }
+            to_game(dx, dy, &g_mouse.x, &g_mouse.y);
+        }
         user32_post_message(0x0200, 0, ((uint32_t)g_mouse.y << 16) | ((uint32_t)g_mouse.x & 0xFFFFu));
         break;
     case SDL_MOUSEBUTTONDOWN:
@@ -1318,7 +1468,9 @@ static void handle_event(const SDL_Event *e)
         int b = e->button.button == SDL_BUTTON_LEFT ? 0 : e->button.button == SDL_BUTTON_RIGHT ? 1 :
                 e->button.button == SDL_BUTTON_MIDDLE ? 2 : 3;
         g_mouse.buttons[b] = down ? 0x80 : 0;
-        to_game(e->button.x, e->button.y, &g_mouse.x, &g_mouse.y);
+        int dx, dy;
+        mouse_to_drawable(e->button.x, e->button.y, &dx, &dy);
+        to_game(dx, dy, &g_mouse.x, &g_mouse.y);
         static const uint32_t msgs[3][2] = { { 0x0202, 0x0201 }, { 0x0205, 0x0204 }, { 0x0208, 0x0207 } };
         if (b < 3)
             user32_post_message(msgs[b][down], 0, ((uint32_t)g_mouse.y << 16) | ((uint32_t)g_mouse.x & 0xFFFFu));
@@ -1331,7 +1483,7 @@ static void handle_event(const SDL_Event *e)
         touch_finger_down(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y);
         break;
     case SDL_FINGERMOTION:
-        touch_finger_down(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y);
+        touch_finger_motion(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y);
         break;
     case SDL_FINGERUP:
         touch_finger_up(e->tfinger.fingerId);
@@ -1385,6 +1537,18 @@ void platform_pump(void)
     /* Touch (front panel): menu tap-to-click, gameplay drag-to-look, SPLIT
      * virtual stick. Runs every pump from the finger table, like the Vita. */
     front_touch();
+    /* Leave synthesized arrow presses visible to several guest input polls;
+     * immediate down/up events can otherwise vanish between menu updates. */
+    if (menu_arrow_key && ++menu_arrow_key_frames >= 4) {
+        platform_key(menu_arrow_key, 0);
+        menu_arrow_key = 0;
+        menu_arrow_key_frames = 0;
+    }
+    /* Retire lifted fingers only after front_touch has consumed this frame's
+     * report. The next poll then runs the normal release/tap path. */
+    for (int i = 0; i < MAX_FINGERS; i++)
+        if (fingers[i].active && fingers[i].released)
+            fingers[i].active = 0;
 
     /* Controller sticks: left stick = four movement controls (OR'd with the
      * touch virtual stick -- pad_control is not reference counted, so the

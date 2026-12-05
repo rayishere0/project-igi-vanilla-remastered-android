@@ -22,6 +22,10 @@ extern NativeHook g_native_hook;
 /* Entry address of a native function that declines (the comparison's recompiled run). */
 extern uint32_t g_native_decline;
 
+/* Horizontal scale for CPU-projected geometry on Android's wider output. The
+ * GPU renderer applies the matching projection change to ordinary D3D draws. */
+float native_aspect_scale(void);
+
 /* First statement of every native entry point (c, esp, ecx, eax and ret in scope). */
 #define NATIVE_ENTRY(fn)                                                    \
     do {                                                                    \

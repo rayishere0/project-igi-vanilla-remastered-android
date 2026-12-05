@@ -221,6 +221,8 @@ int rt_native_terrain_collect(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, 
 
     s84 = GR32(G_TAN_X);
     s90 = GR32(G_TAN_Y);
+    /* Match the collector's horizontal cone to the drawable aspect. */
+    s84 = f2u((float)((double)u2f(s84) / native_aspect_scale()));
     double t = atan2((double)u2f(s84), 1.0);
     memmove(gm + S + 0x200u, gm + G_ORDER2, 0x40);
     t = cos(t);
@@ -518,7 +520,7 @@ int rt_native_terrain_collect(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, 
             s20 = 0;
             s54 = (uint32_t)sar(m - h, s68 + 0x19u);
             if (s5c != 0) {
-                double d = (double)(int32_t)s54 * native_ldf(G_TAN_X);
+                double d = (double)(int32_t)s54 * u2f(s84);
                 native_fcom(&fsw, d, k_lod);
                 if (X87_BELOW(d, k_lod)) {
                     uint32_t bit = 1;

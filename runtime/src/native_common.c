@@ -24,6 +24,24 @@ uint32_t g_native_decline;
 #define G_CLIP_BOTTOM    0x00BCABDCu
 #define K_ONE            0x005333E0u   /* float constant, the numerator of 1/z */
 
+/* These platform queries are implemented by the host shim. Keep the runtime
+ * independent of SDL headers while letting CPU projection match Android's
+ * full drawable aspect without stretching. */
+void platform_get_video_mode(int *w, int *h);
+void platform_get_drawable_size(int *w, int *h);
+
+float native_aspect_scale(void)
+{
+#if defined(__ANDROID__)
+    int mw = 0, mh = 0, dw = 0, dh = 0;
+    platform_get_video_mode(&mw, &mh);
+    platform_get_drawable_size(&dw, &dh);
+    if (mw > 0 && mh > 0 && dw > 0 && dh > 0)
+        return (float)(((double)mw * dh) / ((double)mh * dw));
+#endif
+    return 1.0f;
+}
+
 static inline uint32_t f2u(float v)
 {
     uint32_t b;
@@ -34,7 +52,8 @@ static inline uint32_t f2u(float v)
 void native_view_load(NativeView *v)
 {
     v->one = native_ldf(K_ONE);
-    v->psx = native_ldf(G_PROJ_SX);
+    /* Match the widened horizontal frustum used by the drawable viewport. */
+    v->psx = native_ldf(G_PROJ_SX) * native_aspect_scale();
     v->psy = native_ldf(G_PROJ_SY);
     v->pcx = native_ldf(G_PROJ_CX);
     v->pcy = native_ldf(G_PROJ_CY);

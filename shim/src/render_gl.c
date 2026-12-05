@@ -5,6 +5,9 @@
 #include "bench.h"
 #include "tick_test.h"
 #include "igi_fixes.h"
+#if defined(__ANDROID__)
+#include "pad_input.h"
+#endif
 #include "render.h"
 #include "vita_settings.h"
 #if defined(__ANDROID__)
@@ -256,11 +259,11 @@ static void load_aspect_setting(void)
      * zremap/cull keys are read here from the file directly (they are not part
      * of the options screen). On Android the Vita store defaults to fill and
      * reads a different igi.cfg path (<external>/pc/igi.cfg), so Android owns
-     * the key itself and defaults to widescreen -- the game fills the phone
-     * display and the backend widens the horizontal FOV to match, so it is
-     * not stretched. aspect=keep in igi.cfg restores the 4:3 pillarbox. */
+     * the key itself. Android always follows the full drawable; the game
+     * widens its horizontal FOV to match, so the picture is not stretched. */
 #if defined(__ANDROID__)
-    aspect_fill = !android_settings_aspect_keep();
+    /* Android uses the full drawable. */
+    aspect_fill = 0;
 #else
     aspect_fill = !vita_settings_aspect_keep();
 #endif
@@ -283,8 +286,12 @@ static void load_aspect_setting(void)
         fclose(f);
     }
 #endif
+#if !defined(__ANDROID__)
     if (v)
         aspect_fill = strncmp(v, "fill", 4) == 0;
+#else
+    (void)v;
+#endif
     if (cv)
         cull_override = strncmp(cv, "off", 3) == 0 ? 1 : strncmp(cv, "flip", 4) == 0 ? 2 : 0;
     if (cull_override)
@@ -296,6 +303,14 @@ static void update_letterbox(void)
     if (aspect_fill < 0)
         load_aspect_setting();
     platform_get_drawable_size(&fb_w, &fb_h);
+#if defined(__ANDROID__)
+    /* Follow the phone surface exactly. The 3D projection widens to the
+     * drawable aspect, while 2D UI keeps its authored 4:3 proportions. */
+    vp_x = 0;
+    vp_y = 0;
+    vp_w = fb_w;
+    vp_h = fb_h;
+#else
     if (aspect_fill) {
         vp_w = fb_w;
         vp_h = fb_h;
@@ -306,6 +321,7 @@ static void update_letterbox(void)
         vp_w = fb_w;
         vp_h = (int)((int64_t)fb_w * rt_h / rt_w);
     }
+#endif
     vp_x = (fb_w - vp_w) / 2;
     vp_y = (fb_h - vp_h) / 2;
 }
@@ -314,10 +330,24 @@ static void update_letterbox(void)
 static FrameParams params_sent;
 static int params_sent_valid;
 
+static int render_menu_cover(void)
+{
+#if defined(__ANDROID__)
+    uint32_t ui = igi_ui_state();
+    /* Keep menu and in-engine cutscene scenes full-bleed too. Their 2D
+     * interface remains on the centered logical canvas, while scene geometry
+     * uses the phone's actual viewport and horizontal field of view. */
+    return ui != 9u;
+#else
+    return 0;
+#endif
+}
+
 static void send_params(void)
 {
-    FrameParams f = { rt_w, rt_h, fb_w, fb_h, vp_x, vp_y, vp_w, vp_h, diag_mode, cull_override, z_remap,
-                      fine_timing > 0 && !rq_on };
+    int menu_cover = render_menu_cover();
+    FrameParams f = { rt_w, rt_h, fb_w, fb_h, vp_x, vp_y, vp_w, vp_h, menu_cover, diag_mode, cull_override,
+                      z_remap, fine_timing > 0 && !rq_on };
     const int *a = (const int *)(const void *)&f, *b = (const int *)(const void *)&params_sent;
     int diff = !params_sent_valid;
     for (size_t i = 0; i < sizeof(f) / sizeof(int); i++)
@@ -334,6 +364,12 @@ static void draw_bars(void)
 {
     if (vp_w == fb_w && vp_h == fb_h)
         return;
+#if defined(__ANDROID__)
+    /* The main-menu scene covers the full drawable. Painting bars over the
+     * unused 4:3 gameplay UI area would hide that artwork. */
+    if (!pad_in_gameplay())
+        return;
+#endif
     send_params();
     rq_exec(bk_bars, NULL, 0);
 }
@@ -640,8 +676,14 @@ void render_clear(uint32_t nrects, const Rect *rects, uint32_t flags, uint32_t c
             l = g_rs.vp_x; t = g_rs.vp_y; rr = g_rs.vp_x + g_rs.vp_w; b = g_rs.vp_y + g_rs.vp_h;
         }
         int full = l <= 0 && t <= 0 && rr >= rt_w && b >= rt_h;
-        c.r[i].full = full && vp_w == fb_w && vp_h == fb_h;
-        to_fb(l, t, rr - l, b - t, &c.r[i].x, &c.r[i].y, &c.r[i].w, &c.r[i].h);
+        c.r[i].full = full && (render_menu_cover() || (vp_w == fb_w && vp_h == fb_h));
+        if (c.r[i].full) {
+            c.r[i].x = c.r[i].y = 0;
+            c.r[i].w = fb_w;
+            c.r[i].h = fb_h;
+        } else {
+            to_fb(l, t, rr - l, b - t, &c.r[i].x, &c.r[i].y, &c.r[i].w, &c.r[i].h);
+        }
     }
     send_params();
     rq_exec(bk_clear, &c, offsetof(ClearCmd, r) + n * sizeof(c.r[0]));

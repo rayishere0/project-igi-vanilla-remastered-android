@@ -639,11 +639,45 @@ static int draw_is_full_target(const DrawCmd *d)
     if (min_x > max_x)
         return 0;
     /* Within a couple of game pixels of every edge. */
-    return min_x <= 2.0f && max_x >= (float)B.rt_w - 2.0f && min_y <= 2.0f &&
-           max_y >= (float)B.rt_h - 2.0f;
+    /* Game fullscreen quads can land a few raster pixels inside the logical
+     * edge because of half-pixel conventions. Keep a small proportional
+     * tolerance so they still cover the phone framebuffer. */
+    float edge_x = (float)B.rt_w * 0.01f;
+    float edge_y = (float)B.rt_h * 0.01f;
+    return min_x <= edge_x && max_x >= (float)B.rt_w - edge_x && min_y <= edge_y &&
+           max_y >= (float)B.rt_h - edge_y;
 }
 
-static void load_screen_ortho_mode(int texel_snap, int full)
+/* The original game CPU-projects terrain and a few world meshes into
+ * pre-transformed vertices. The game leaves its perspective matrix active for
+ * those draws; menu/HUD passes switch to an orthographic projection. World
+ * draws must share the full phone viewport with the ordinary perspective path,
+ * or terrain and objects slide apart during camera motion. */
+static int draw_is_perspective_projected(const DrawCmd *d)
+{
+    if (!d->L.pretransformed || d->A.vbo != 0 || d->L.pos_size != 4 || d->nv < 3 || !d->A.pos)
+        return 0;
+    int stride = d->A.stride > 0 ? d->A.stride : (int)(4 * sizeof(float));
+    const char *base = (const char *)d->A.pos;
+    float first_rhw = 0.0f;
+    unsigned valid = 0, varied = 0;
+    for (uint32_t i = 0; i < d->nv; i++) {
+        const float *p = (const float *)(base + (size_t)i * (size_t)stride);
+        float rhw = p[3];
+        if (!isfinite(rhw) || rhw <= 0.0f)
+            continue;
+        if (valid == 0)
+            first_rhw = rhw;
+        else if (fabsf(rhw - first_rhw) > 0.0005f * fmaxf(1.0f, fabsf(first_rhw)))
+            varied++;
+        valid++;
+    }
+    /* A world-projected batch carries varying inverse-depth RHW; 2D widgets
+     * use a constant RHW and stay on the authored UI canvas. */
+    return valid >= 3 && varied * 2u >= valid;
+}
+
+static void load_screen_ortho_mode(int texel_snap, int full, int perspective_projected)
 {
     /* 2D (menus, HUD) keeps the render target's aspect -- except a draw
      * that covers the whole target (the menu backdrop / scenery image),
@@ -657,11 +691,46 @@ static void load_screen_ortho_mode(int texel_snap, int full)
      * full viewport either way. */
     int vw = B.vp_w, vh = B.vp_h;
     int vx = B.vp_x, vy = B.vp_y;
-    if (!full)
+#if defined(__ANDROID__)
+    if (perspective_projected && B.fb_w > 0 && B.fb_h > 0) {
+        vx = vy = 0;
+        vw = B.fb_w;
+        vh = B.fb_h;
+    }
+    /* Full-target scenery (not menu widgets) covers the actual phone panel.
+     * Use the framebuffer viewport and crop the 4:3 source vertically or
+     * horizontally as needed, preserving its pixels instead of stretching it
+     * or leaving the frame's side bars exposed. */
+    int cover = 0;
+    if (full && B.fb_w > 0 && B.fb_h > 0) {
+        vx = vy = 0;
+        vw = B.fb_w;
+        vh = B.fb_h;
+        cover = 1;
+    }
+#endif
+    if (!full && !perspective_projected)
         fit_2d_rect(B.vp_x, B.vp_y, B.vp_w, B.vp_h, &vx, &vy, &vw, &vh);
     c_viewport(vx, vy, vw, vh);
     double off = texel_snap && (vw != B.rt_w || vh != B.rt_h) ? 0.0 : 0.5;
     float m[16];
+#if defined(__ANDROID__)
+    if (cover && B.rt_w > 0 && B.rt_h > 0) {
+        double l = 0.0, r = B.rt_w, b = B.rt_h, t = 0.0;
+        if ((int64_t)B.fb_w * B.rt_h > (int64_t)B.fb_h * B.rt_w) {
+            double visible_h = (double)B.rt_w * B.fb_h / B.fb_w;
+            double crop = (B.rt_h - visible_h) * 0.5;
+            b = B.rt_h - crop;
+            t = crop;
+        } else {
+            double visible_w = (double)B.rt_h * B.fb_w / B.fb_h;
+            double crop = (B.rt_w - visible_w) * 0.5;
+            l = crop;
+            r = B.rt_w - crop;
+        }
+        ortho_matrix(l - off, r - off, b - off, t - off, 0.0, -1.0, m);
+    } else
+#endif
     ortho_matrix(-off, B.rt_w - off, B.rt_h - off, -off, 0.0, -1.0, m);
     if (use_z_remap()) {
         c_depthrange(0.0f, 1.0f);
@@ -672,12 +741,6 @@ static void load_screen_ortho_mode(int texel_snap, int full)
     }
     c_load_matrix(GL_PROJECTION, m);
     c_load_matrix(GL_MODELVIEW, identity_matrix);
-}
-
-/* 2D in the centred aspect-preserving rect (the UI box, HUD, text). */
-static void load_screen_ortho(int texel_snap)
-{
-    load_screen_ortho_mode(texel_snap, 0);
 }
 
 void bk_clear(const void *p)
@@ -760,7 +823,7 @@ void bk_quad(const void *p)
      * scenery): stretch it to fill the screen, as for a full-target 2D
      * draw above. Any other blit is a UI element and keeps the centred
      * aspect-preserving rect. */
-    load_screen_ortho_mode(0, q->dr.l <= 0 && q->dr.t <= 0 && q->dr.r >= B.rt_w && q->dr.b >= B.rt_h);
+    load_screen_ortho_mode(0, q->dr.l <= 0 && q->dr.t <= 0 && q->dr.r >= B.rt_w && q->dr.b >= B.rt_h, 0);
     float m[16];
     ortho_matrix(0, B.rt_w, B.rt_h, 0, -1, 1, m);
     c_load_matrix(GL_PROJECTION, m);
@@ -1233,13 +1296,26 @@ static void apply_states_now(const DrawCmd *d)
 static void apply_transforms(const DrawCmd *d)
 {
     if (d->L.pretransformed) {
-        load_screen_ortho_mode(d->stage[0].tex && d->stage[0].magf == GL_NEAREST,
-                               draw_is_full_target(d));
+        int full = draw_is_full_target(d);
+        int perspective_projected = !full && draw_is_perspective_projected(d);
+        load_screen_ortho_mode(d->stage[0].tex && d->stage[0].magf == GL_NEAREST, full,
+                               perspective_projected);
         return;
     }
     GLint x, y;
     GLsizei w, h;
-    to_fb(d->vp_x, d->vp_y, d->vp_w, d->vp_h, &x, &y, &w, &h);
+    if (B.menu_cover && B.fb_w > 0 && B.fb_h > 0 && B.rt_w > 0 && B.rt_h > 0) {
+        int32_t x0 = (int32_t)((int64_t)d->vp_x * B.fb_w / B.rt_w);
+        int32_t x1 = (int32_t)((int64_t)(d->vp_x + d->vp_w) * B.fb_w / B.rt_w);
+        int32_t y0 = (int32_t)((int64_t)d->vp_y * B.fb_h / B.rt_h);
+        int32_t y1 = (int32_t)((int64_t)(d->vp_y + d->vp_h) * B.fb_h / B.rt_h);
+        x = x0;
+        y = B.fb_h - y1;
+        w = x1 - x0;
+        h = y1 - y0;
+    } else {
+        to_fb(d->vp_x, d->vp_y, d->vp_w, d->vp_h, &x, &y, &w, &h);
+    }
     c_viewport(x, y, w, h);
     /* D3D clip-space z is [0, w]; GL wants [-w, w]: z' = 2z - w. */
     float p[16];
@@ -1256,7 +1332,7 @@ static void apply_transforms(const DrawCmd *d)
      * factor is 1, so nothing changes there. */
     if (B.vp_w > 0 && B.vp_h > 0 && B.rt_w > 0 && B.rt_h > 0) {
         float rt_aspect = (float)B.rt_w / (float)B.rt_h;
-        float vp_aspect = (float)B.vp_w / (float)B.vp_h;
+        float vp_aspect = B.menu_cover ? (float)B.fb_w / (float)B.fb_h : (float)B.vp_w / (float)B.vp_h;
         if (vp_aspect > rt_aspect && fabsf(d->proj[11] - 1.0f) < 0.001f &&
             fabsf(d->proj[15]) < 0.001f && d->proj[0] != 0.0f)
             p[0] = d->proj[0] * (rt_aspect / vp_aspect);

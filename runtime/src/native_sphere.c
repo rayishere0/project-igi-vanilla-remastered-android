@@ -22,6 +22,7 @@
  * saved registers), the plane distance it leaves in its argument slot and the
  * x87 status word of the last comparison are reproduced. */
 #include "native.h"
+#include <math.h>
 
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
@@ -102,8 +103,14 @@ int rt_native_sphere_cull(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint
         eax_out = pin;
     } else {
         const double x = ldf(gm, s), y = ldf(gm, s + 4u);
-        const double a = (x - ldf(gm, G_LEFT_K) * z) * ldf(gm, G_LEFT_S);
-        const double b = (x - ldf(gm, G_RIGHT_K) * z) * ldf(gm, G_RIGHT_S);
+        /* Use the same widened horizontal frustum as the drawable camera. */
+        const double aspect = (double)native_aspect_scale();
+        const double left_k = ldf(gm, G_LEFT_K) / aspect;
+        const double right_k = ldf(gm, G_RIGHT_K) / aspect;
+        const double left_s = 1.0 / sqrt(1.0 + left_k * left_k);
+        const double right_s = 1.0 / sqrt(1.0 + right_k * right_k);
+        const double a = (x - left_k * z) * left_s;
+        const double b = (x - right_k * z) * right_s;
         const float bf = f32(b);
         stw(gm, E + 4u, bf);
         const float cf = f32((y - ldf(gm, G_TOP_K) * z) * ldf(gm, G_TOP_S));

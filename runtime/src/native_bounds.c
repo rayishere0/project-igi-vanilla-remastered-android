@@ -273,7 +273,8 @@ int rt_native_group_bounds(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uin
         }
         const double ox = ofs[0], oy = ofs[1], oz = ofs[2];
         const double near = ldf(gm, C_NEAR), one = ldf(gm, C_ONE);
-        const double psx = ldf(gm, G_PROJ_SX), psy = ldf(gm, G_PROJ_SY), pcx = ldf(gm, G_PROJ_CX);
+        const double psx = ldf(gm, G_PROJ_SX) * native_aspect_scale();
+        const double psy = ldf(gm, G_PROJ_SY), pcx = ldf(gm, G_PROJ_CX);
         const double pcy = ldf(gm, G_PROJ_CY), left = ldf(gm, G_CLIP_LEFT), top = ldf(gm, G_CLIP_TOP);
         const double right = ldf(gm, G_CLIP_RIGHT), bottom = ldf(gm, G_CLIP_BOTTOM);
         uint32_t src = rt_ld32(gm + mesh + MESH_VERTS) + 12u * rt_ld32(gm + grp);

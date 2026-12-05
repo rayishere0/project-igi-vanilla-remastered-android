@@ -968,9 +968,9 @@ static int startup_run_video(void)
         rt_log("startup: intro video unavailable; skipping to the game");
         return 0;
     }
-    /* The video is 4:3 (1440x1080), like the game: pillarbox it, centred on
-     * black -- the same framing as Fix 1. */
-    float scale = startup_clampf(fminf((float)startup_dw / (float)vid.vw,
+    /* Cover the phone panel while preserving the movie's pixels. A wider
+     * phone crops the movie vertically; a taller display crops it sideways. */
+    float scale = startup_clampf(fmaxf((float)startup_dw / (float)vid.vw,
                                         (float)startup_dh / (float)vid.vh),
                                   0.0f, 1e9f);
     float dw = (float)vid.vw * scale, dh = (float)vid.vh * scale;

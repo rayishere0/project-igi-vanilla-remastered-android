@@ -41,6 +41,7 @@ typedef struct FrameParams {
     int rt_w, rt_h;             /* game resolution */
     int fb_w, fb_h;             /* drawable */
     int vp_x, vp_y, vp_w, vp_h; /* game image inside the drawable */
+    int menu_cover;              /* render menu scenery over the full drawable */
     int diag;                   /* diagnostic mode (DIAG_*) */
     int cull_override;          /* 0 normal, 1 off, 2 flipped */
     int z_remap;                /* remap D3D clip z to GL's (before the diagnostic flip) */

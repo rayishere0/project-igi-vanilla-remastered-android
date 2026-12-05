@@ -2336,7 +2336,9 @@ int rt_native_terrain_render(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, u
     f.top = gf(G_CLIP_TOP);
     f.right = gf(G_CLIP_RIGHT);
     f.bottom = gf(G_CLIP_BOTTOM);
-    f.proj_sx = gf(G_PROJ_SX);
+    /* Terrain is CPU-projected into TL vertices, so match the widened
+     * horizontal projection used by the full drawable viewport. */
+    f.proj_sx = gf(G_PROJ_SX) * native_aspect_scale();
     f.proj_sy = gf(G_PROJ_SY);
     f.proj_cx = gf(G_PROJ_CX);
     f.proj_cy = gf(G_PROJ_CY);
