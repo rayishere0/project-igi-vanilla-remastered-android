@@ -458,11 +458,20 @@ static void replace_keyboard_bindings(void)
  * game, so the added entries are bound. */
 static void ensure_pad_bindings(void)
 {
+    /* Last count logged per player; 0xFFFFFFFF = never logged. */
+    static uint32_t logged_count[MAX_PLAYERS];
+    static int logged_init;
+    if (!logged_init) {
+        for (uint32_t q = 0; q < MAX_PLAYERS; q++)
+            logged_count[q] = 0xFFFFFFFFu;
+        logged_init = 1;
+    }
     for (uint32_t p = 0; p < MAX_PLAYERS; p++) {
         uint32_t table = PLAYER_BINDINGS + p * PLAYER_STRIDE, count_at = PLAYER_COUNT + p * PLAYER_STRIDE;
         uint32_t count = RD32(count_at);
         if (count == 0u || count > MAX_BINDINGS)
             continue;
+        uint32_t before = count;
         for (unsigned a = 0; a < sizeof(pad_defaults) / sizeof(pad_defaults[0]); a++) {
             uint32_t action = pad_defaults[a].action;
             uint8_t code = pad_defaults[a].code;
@@ -481,6 +490,16 @@ static void ensure_pad_bindings(void)
             WR32(e + 8u, code);
             count++;
             WR32(count_at, count);
+        }
+        /* PR #8: log when the pad bindings are (re)ensured, so a
+         * dead-buttons report can be settled from logcat (did ensure run?
+         * how many entries?). Logs only when the count changed since the
+         * last log, so the per-frame re-ensure (end_frame, below) does
+         * not spam. */
+        if (count != logged_count[p]) {
+            logged_count[p] = count;
+            rt_log("igi: pad bindings player %u: %u -> %u entries (added %u)\n",
+                   p, before, count, count - before);
         }
     }
 }
@@ -852,6 +871,19 @@ void igi_controls_end_frame(void)
 {
     if (list_frames <= LIST_SEEN_FRAMES)
         list_frames++;
+#if defined(__ANDROID__)
+    /* PR #8: re-ensure the pad bindings every frame (Android, pad scheme
+     * off -- the touch buttons' case). The bind hook (0x004ED5E0) fires
+     * once at bind-for-play; if its timing is wrong on Android or a later
+     * config reload wipes the extra entries, every pad button (fire, aim,
+     * jump, ...) is dead with no error. ensure_pad_bindings is
+     * idempotent -- it only writes entries that are missing -- so this
+     * is safe, and its log line is the discriminator if the buttons are
+     * still dead. Skipped while the controls screen list is live, so a
+     * live rebind is never disturbed. */
+    if (valid && !scheme && !(list_obj && list_frames <= LIST_SEEN_FRAMES))
+        ensure_pad_bindings();
+#endif
 }
 
 void igi_controls_probe(Ctx *c, uint32_t func, uint32_t sp)

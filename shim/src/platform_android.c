@@ -375,7 +375,7 @@ static void mouse_motion(int32_t mx, int32_t my)
 #define DIK_ESCAPE 0x01u      /* DirectInput code for Escape (pad_input.c) */
 
 enum AndroidButtonId {
-    AB_MENU, AB_MAP, AB_STICK, AB_STANCE, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP, AB_RELOAD, AB_USE, AB_WEAPON,
+    AB_MENU, AB_MAP, AB_STICK, AB_GOGGLES, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP, AB_RELOAD, AB_USE, AB_WEAPON,
     AB_SKIP,   /* cutscenes only (and the startup splash/video) */
     AB_COUNT
 };
@@ -398,8 +398,9 @@ typedef struct AndroidButtonDef {
  * centre fraction = (x-33)/934, (y-189)/755; diameters from the measured
  * bounding boxes, width-based, as a fraction of drawable height).
  * Hamburger top-left (bare lines, no ring); "Map" top-right (bare text);
- * bottom-left a small white-circle joystick with the stance figure to its
- * left (bare figure, no ring), both near the bottom edge; right side a
+ * bottom-left a small white-circle joystick near the bottom edge; the
+ * goggles button sits on the right edge at mid-height, between Map and
+ * Use; right side a
  * LARGE fire circle (diagonal bullet) with the aim crosshair above it and
  * the door/use icon above that on the right edge at mid-height, and the
  * jump figure below the aim; a small bottom-right cluster along the very
@@ -412,7 +413,7 @@ static const AndroidButtonDef android_buttons[AB_COUNT] = {
     { AND_ICON_HAMBURGER, 0, 0, NULL,   0.030f, 0.061f, 0.050f, ABK_KEY,   0,              0, DIK_ESCAPE },   /* menu */
     { AND_ICON_NONE,      0, 0, "Map",  0.927f, 0.073f, 0.0f,   ABK_PAD,   PAD_DPAD_RIGHT, 0, 0 },          /* map */
     { AND_ICON_STICK,     0, 0, NULL,   0.139f, 0.877f, 0.063f, ABK_STICK, 0,              0, 0 },          /* joystick */
-    { AND_ICON_STANCE,    0, 0, NULL,   0.055f, 0.885f, 0.140f, ABK_PAD,   PAD_L,          0, 0 },          /* stance */
+    { AND_ICON_GOGGLES,   0, 1, NULL,   0.958f, 0.375f, 0.080f, ABK_PAD,   PAD_DPAD_UP,    0, 0 },          /* goggles (binoculars; PR #8, replaces stance) */
     { AND_ICON_BULLET,    0, 1, NULL,   0.867f, 0.758f, 0.133f, ABK_PAD,   PAD_R,          0, 0 },          /* fire */
     { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.961f, 0.645f, 0.093f, ABK_MOUSE, 0,              1, 0 },          /* aim */
     { AND_ICON_RUN,       0, 1, NULL,   0.920f, 0.947f, 0.085f, ABK_PAD,   PAD_DPAD_DOWN,  0, 0 },          /* sprint */
@@ -1514,9 +1515,18 @@ void platform_pump(void)
     /* Controller sticks: left stick = four movement controls (OR'd with the
      * touch virtual stick -- pad_control is not reference counted, so the
      * two sources share one press per direction, like the Vita); right
-     * stick = relative mouse look, scaled by elapsed time. */
-    if (controller) {
-        int lx = ctrl_deadzone(ctrl_lx), ly = ctrl_deadzone(ctrl_ly);
+     * stick = relative mouse look, scaled by elapsed time.
+     * PR #8: the virtual-stick merge MUST run on a touch-only phone
+     * (controller == NULL). It used to live inside `if (controller)`, so
+     * vstick_want was never published and the joystick could never move
+     * the player -- the Vita merges it unconditionally every pump. Only
+     * the physical right-stick look stays controller-gated. */
+    {
+        int lx = 0, ly = 0;
+        if (controller) {
+            lx = ctrl_deadzone(ctrl_lx);
+            ly = ctrl_deadzone(ctrl_ly);
+        }
         uint8_t want[4] = { ly < -CTRL_STICK_THRESHOLD, ly > CTRL_STICK_THRESHOLD,
                             lx < -CTRL_STICK_THRESHOLD, lx > CTRL_STICK_THRESHOLD };
         for (int i = 0; i < 4; i++) {
@@ -1526,6 +1536,8 @@ void platform_pump(void)
                 pad_control(stick_controls[i], w);
             }
         }
+    }
+    if (controller) {
         uint64_t now = SDL_GetPerformanceCounter();
         if (last_look) {
             float dt = (float)(now - last_look) / (float)SDL_GetPerformanceFrequency();
